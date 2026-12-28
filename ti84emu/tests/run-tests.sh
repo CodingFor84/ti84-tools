@@ -145,4 +145,27 @@ assert mem["hex"] == "3E99D300C9", f"unexpected userMem payload: {mem}"
 print("  OK: .8xp AsmPrgm parsed and loaded to $9D95 (3E99D300C9)")
 '
 
-echo "ALL 7 TESTS PASSED!"
+echo "[8/8] Testing error handling & valid JSON regressions..."
+python3 - "$EMU" "$BASIC_ROM" << 'EOF'
+import json, subprocess, sys
+
+emu, rom = sys.argv[1], sys.argv[2]
+
+def expect_clean_json_error(args, desc):
+    proc = subprocess.run([emu, "--quiet", "--rom", rom, *args, "--json"],
+                          capture_output=True, text=True)
+    assert proc.returncode != 0, f"{desc}: expected non-zero rc, got 0"
+    assert proc.returncode != 134 and proc.returncode >= 0, f"{desc}: crashed with rc={proc.returncode}"
+    doc = json.loads(proc.stdout)
+    assert doc.get("ok") is False, f"{desc}: expected ok=false, got {doc}"
+    print(f"  OK: {desc} (rc={proc.returncode}, valid JSON)")
+
+expect_clean_json_error(["--load", "/nonexistent/foo.8xp"], "missing .8xp")
+expect_clean_json_error(["--load", "/nonexistent/foo.8xk"], "missing .8xk")
+expect_clean_json_error(["--run-cycles", "100", "--break", "ZZZ"], "invalid --break after --run-cycles")
+expect_clean_json_error(["--search", ""], "empty --search")
+expect_clean_json_error(["--run-cycles", "-5"], "negative --run-cycles")
+expect_clean_json_error(["--mem", "0:20000"], "oversized --mem (>65536)")
+EOF
+
+echo "ALL 8 TESTS PASSED!"

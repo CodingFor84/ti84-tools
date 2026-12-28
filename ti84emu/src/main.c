@@ -231,7 +231,7 @@ static int parse_u32(const char *s, int default_base, uint32_t *out)
 {
     char *end = NULL;
     unsigned long val;
-    if (!s || !s[0]) {
+    if (!s || !s[0] || s[0] == '-' || isspace((unsigned char)s[0])) {
         return -1;
     }
     if (s[0] == '$') {
@@ -755,6 +755,8 @@ int main(int argc, char **argv)
         fclose(sav_fp);
     }
 
+    int emitted_count = 0;
+
     if (json_mode) {
         fputs("{\"model\":", stdout);
         json_escape(stdout, calc->hw.name);
@@ -764,11 +766,11 @@ int main(int argc, char **argv)
                 (unsigned)calc->hw.romsize, (unsigned)calc->hw.ramsize);
     }
 
+    #define JSON_SEP() do { if (json_mode) { if (emitted_count > 0) fputc(',', stdout); emitted_count++; } } while (0)
+    #define JSON_ERR(msg) do { if (json_mode) { JSON_SEP(); fputs("{\"type\":\"error\",\"error\":", stdout); json_escape(stdout, (msg)); fputc('}', stdout); } } while (0)
+
     for (i = 0; i < n_actions; i++) {
         Action act = actions[i];
-        if (json_mode && i > 0) {
-            fputc(',', stdout);
-        }
 
         switch (act.kind) {
             case ACT_LOAD: {
@@ -776,6 +778,7 @@ int main(int argc, char **argv)
                 if (ti84_load_file(calc, act.arg, load_mode, &lr) != 0) {
                     fprintf(stderr, "ti84emu: %s\n", lr.error);
                     if (json_mode) {
+                        JSON_SEP();
                         fputs("{\"type\":\"load\",\"ok\":false,\"error\":", stdout);
                         json_escape(stdout, lr.error);
                         fputc('}', stdout);
@@ -784,6 +787,7 @@ int main(int argc, char **argv)
                     break;
                 }
                 if (json_mode) {
+                    JSON_SEP();
                     fputs("{\"type\":\"load\",\"ok\":true,\"path\":", stdout);
                     json_escape(stdout, act.arg);
                     fputs(",\"format\":", stdout);
@@ -807,6 +811,7 @@ int main(int argc, char **argv)
             case ACT_RESET:
                 tilem_calc_reset(calc);
                 if (json_mode) {
+                    JSON_SEP();
                     fputs("{\"type\":\"reset\",\"ok\":true}", stdout);
                 } else {
                     puts("Calculator reset.");
@@ -815,13 +820,17 @@ int main(int argc, char **argv)
             case ACT_BREAK: {
                 uint32_t addr = 0;
                 if (parse_u32(act.arg, 16, &addr) != 0 || n_bps >= MAX_BREAKPOINTS) {
-                    fprintf(stderr, "ti84emu: invalid breakpoint address '%s'\n", act.arg);
+                    char err[128];
+                    snprintf(err, sizeof(err), "invalid breakpoint address '%s'", act.arg);
+                    fprintf(stderr, "ti84emu: %s\n", err);
+                    JSON_ERR(err);
                     exit_code = 2;
                     break;
                 }
                 bp_ids[n_bps++] = tilem_z80_add_breakpoint(
                     calc, TILEM_BREAK_MEM_EXEC, addr & 0xFFFFu, addr & 0xFFFFu, 0xFFFFu, NULL, NULL);
                 if (json_mode) {
+                    JSON_SEP();
                     fprintf(stdout, "{\"type\":\"break\",\"addr\":\"%04X\",\"ok\":true}", addr & 0xFFFFu);
                 } else {
                     printf("Breakpoint set at $%04X\n", addr & 0xFFFFu);
@@ -835,6 +844,7 @@ int main(int argc, char **argv)
                 }
                 n_bps = 0;
                 if (json_mode) {
+                    JSON_SEP();
                     fputs("{\"type\":\"clear_breaks\",\"ok\":true}", stdout);
                 } else {
                     puts("Cleared all breakpoints.");
@@ -846,12 +856,16 @@ int main(int argc, char **argv)
                 int remaining = 0;
                 dword stop;
                 if (parse_u32(act.arg, 10, &cycles) != 0) {
-                    fprintf(stderr, "ti84emu: invalid cycle count '%s'\n", act.arg);
+                    char err[128];
+                    snprintf(err, sizeof(err), "invalid cycle count '%s'", act.arg);
+                    fprintf(stderr, "ti84emu: %s\n", err);
+                    JSON_ERR(err);
                     exit_code = 2;
                     break;
                 }
                 stop = tilem_z80_run(calc, (int)cycles, &remaining);
                 if (json_mode) {
+                    JSON_SEP();
                     fprintf(stdout,
                             "{\"type\":\"run\",\"cycles\":%u,\"remaining\":%d,"
                             "\"stop\":\"%s\",\"PC\":\"%04X\"}",
@@ -869,12 +883,16 @@ int main(int argc, char **argv)
                 int remaining = 0;
                 dword stop;
                 if (parse_u32(act.arg, 10, &ms) != 0) {
-                    fprintf(stderr, "ti84emu: invalid ms count '%s'\n", act.arg);
+                    char err[128];
+                    snprintf(err, sizeof(err), "invalid ms count '%s'", act.arg);
+                    fprintf(stderr, "ti84emu: %s\n", err);
+                    JSON_ERR(err);
                     exit_code = 2;
                     break;
                 }
                 stop = tilem_z80_run_time(calc, (int)(ms * 1000u), &remaining);
                 if (json_mode) {
+                    JSON_SEP();
                     fprintf(stdout,
                             "{\"type\":\"run_ms\",\"ms\":%u,\"remaining_us\":%d,"
                             "\"stop\":\"%s\",\"PC\":\"%04X\"}",
@@ -889,10 +907,14 @@ int main(int argc, char **argv)
             }
             case ACT_KEY:
                 if (run_key_tap(calc, act.arg, hold_ms) != 0) {
+                    char err[128];
+                    snprintf(err, sizeof(err), "unknown key name '%s'", act.arg);
+                    JSON_ERR(err);
                     exit_code = 2;
                     break;
                 }
                 if (json_mode) {
+                    JSON_SEP();
                     fputs("{\"type\":\"key\",\"key\":", stdout);
                     json_escape(stdout, act.arg);
                     fprintf(stdout, ",\"hold_ms\":%d}", hold_ms);
@@ -903,12 +925,16 @@ int main(int argc, char **argv)
             case ACT_KEY_DOWN: {
                 int sc = ti84_key_from_name(act.arg);
                 if (sc < 0) {
-                    fprintf(stderr, "ti84emu: unknown key name '%s'\n", act.arg);
+                    char err[128];
+                    snprintf(err, sizeof(err), "unknown key name '%s'", act.arg);
+                    fprintf(stderr, "ti84emu: %s\n", err);
+                    JSON_ERR(err);
                     exit_code = 2;
                     break;
                 }
                 tilem_keypad_press_key(calc, sc);
                 if (json_mode) {
+                    JSON_SEP();
                     fputs("{\"type\":\"key_down\",\"key\":", stdout);
                     json_escape(stdout, act.arg);
                     fputc('}', stdout);
@@ -920,12 +946,16 @@ int main(int argc, char **argv)
             case ACT_KEY_UP: {
                 int sc = ti84_key_from_name(act.arg);
                 if (sc < 0) {
-                    fprintf(stderr, "ti84emu: unknown key name '%s'\n", act.arg);
+                    char err[128];
+                    snprintf(err, sizeof(err), "unknown key name '%s'", act.arg);
+                    fprintf(stderr, "ti84emu: %s\n", err);
+                    JSON_ERR(err);
                     exit_code = 2;
                     break;
                 }
                 tilem_keypad_release_key(calc, sc);
                 if (json_mode) {
+                    JSON_SEP();
                     fputs("{\"type\":\"key_up\",\"key\":", stdout);
                     json_escape(stdout, act.arg);
                     fputc('}', stdout);
@@ -936,10 +966,14 @@ int main(int argc, char **argv)
             }
             case ACT_KEYS:
                 if (run_key_sequence(calc, act.arg, hold_ms) != 0) {
+                    char err[128];
+                    snprintf(err, sizeof(err), "invalid key sequence '%s'", act.arg);
+                    JSON_ERR(err);
                     exit_code = 2;
                     break;
                 }
                 if (json_mode) {
+                    JSON_SEP();
                     fputs("{\"type\":\"keys\",\"seq\":", stdout);
                     json_escape(stdout, act.arg);
                     fprintf(stdout, ",\"hold_ms\":%d}", hold_ms);
@@ -948,14 +982,17 @@ int main(int argc, char **argv)
                 }
                 break;
             case ACT_SCREEN_TEXT:
+                JSON_SEP();
                 emit_screen_text(stdout, calc, json_mode);
                 break;
             case ACT_SCREEN_PBM:
                 if (ti84_write_lcd_pbm(calc, act.arg) != 0) {
+                    JSON_ERR("failed to write PBM screenshot");
                     exit_code = 1;
                     break;
                 }
                 if (json_mode) {
+                    JSON_SEP();
                     fputs("{\"type\":\"screen_pbm\",\"path\":", stdout);
                     json_escape(stdout, act.arg);
                     fputs(",\"width\":96,\"height\":64,\"ok\":true}", stdout);
@@ -965,10 +1002,12 @@ int main(int argc, char **argv)
                 break;
             case ACT_SCREEN_PNG:
                 if (ti84_write_lcd_png(calc, act.arg) != 0) {
+                    JSON_ERR("failed to write PNG screenshot");
                     exit_code = 1;
                     break;
                 }
                 if (json_mode) {
+                    JSON_SEP();
                     fputs("{\"type\":\"screen_png\",\"path\":", stdout);
                     json_escape(stdout, act.arg);
                     fputs(",\"width\":96,\"height\":64,\"ok\":true}", stdout);
@@ -977,6 +1016,7 @@ int main(int argc, char **argv)
                 }
                 break;
             case ACT_REGS:
+                JSON_SEP();
                 emit_regs(stdout, calc, json_mode);
                 break;
             case ACT_MEM: {
@@ -984,33 +1024,51 @@ int main(int argc, char **argv)
                 char *colon = copy ? strchr(copy, ':') : NULL;
                 uint32_t addr = 0, len = 0;
                 if (!copy || !colon) {
-                    fprintf(stderr, "ti84emu: --mem expects <addr>:<len>\n");
+                    const char *err = "--mem expects <addr>:<len>";
+                    fprintf(stderr, "ti84emu: %s\n", err);
+                    JSON_ERR(err);
                     free(copy);
                     exit_code = 2;
                     break;
                 }
                 *colon = '\0';
-                if (parse_u32(copy, 16, &addr) != 0 || parse_u32(colon + 1, 16, &len) != 0) {
-                    fprintf(stderr, "ti84emu: invalid --mem range '%s'\n", act.arg);
+                if (parse_u32(copy, 16, &addr) != 0 || parse_u32(colon + 1, 16, &len) != 0 || len > 65536u) {
+                    char err[128];
+                    snprintf(err, sizeof(err), "invalid --mem range '%s' (max length 10000h / 65536)", act.arg);
+                    fprintf(stderr, "ti84emu: %s\n", err);
+                    JSON_ERR(err);
                     free(copy);
                     exit_code = 2;
                     break;
                 }
                 free(copy);
+                JSON_SEP();
                 emit_mem_dump(stdout, calc, addr, len, json_mode);
                 break;
             }
             case ACT_SEARCH_ASCII:
+                if (!act.arg || act.arg[0] == '\0') {
+                    const char *err = "search pattern must not be empty";
+                    fprintf(stderr, "ti84emu: %s\n", err);
+                    JSON_ERR(err);
+                    exit_code = 2;
+                    break;
+                }
+                JSON_SEP();
                 emit_search(stdout, calc, (const byte *)act.arg, strlen(act.arg), act.arg, json_mode);
                 break;
             case ACT_SEARCH_HEX: {
                 byte *needle = NULL;
                 size_t nlen = 0;
                 if (parse_hex_bytes(act.arg, &needle, &nlen) != 0) {
-                    fprintf(stderr, "ti84emu: invalid hex search pattern '%s'\n", act.arg);
+                    char err[128];
+                    snprintf(err, sizeof(err), "invalid hex search pattern '%s'", act.arg);
+                    fprintf(stderr, "ti84emu: %s\n", err);
+                    JSON_ERR(err);
                     exit_code = 2;
                     break;
                 }
+                JSON_SEP();
                 emit_search(stdout, calc, needle, nlen, act.arg, json_mode);
                 free(needle);
                 break;
@@ -1021,10 +1079,14 @@ int main(int argc, char **argv)
         }
     }
 
+    #undef JSON_ERR
+    #undef JSON_SEP
+
     if (json_mode) {
         fprintf(stdout, "],\"ok\":%s}\n", exit_code == 0 ? "true" : "false");
     }
 
+    ti84_loader_exit();
     tilem_calc_free(calc);
     free(actions);
     return exit_code;

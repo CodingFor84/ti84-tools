@@ -120,10 +120,63 @@ static int parse_raw_ti83f(const char *path, byte **out_data, size_t *out_len, c
     return 0;
 }
 
+static int g_tifiles_initialized = 0;
+
+void ti84_loader_init(void)
+{
+    if (!g_tifiles_initialized) {
+        tifiles_library_init();
+        g_tifiles_initialized = 1;
+    }
+}
+
+void ti84_loader_exit(void)
+{
+    if (g_tifiles_initialized) {
+        tifiles_library_exit();
+        g_tifiles_initialized = 0;
+    }
+}
+
+static void copy_var_name(char *dst, size_t cap, const char *src)
+{
+    size_t n;
+    if (!dst || cap == 0) {
+        return;
+    }
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
 int ti84_load_file(TilemCalc *calc, const char *path, Ti84LoadMode mode, Ti84LoadResult *result)
 {
+    FILE *probe;
     memset(result, 0, sizeof(*result));
     result->mode = (int)mode;
+
+    if (!path || !path[0]) {
+        snprintf(result->error, sizeof(result->error), "empty file path");
+        return -1;
+    }
+
+    /* Check readability before calling libtifiles2 to avoid its double-free bug
+     * on missing/unreadable files. */
+    probe = fopen(path, "rb");
+    if (!probe) {
+        snprintf(result->error, sizeof(result->error), "cannot open '%s': %s", path, strerror(errno));
+        return -1;
+    }
+    fclose(probe);
+
+    ti84_loader_init();
 
     if (has_ext_ci(path, ".8xk")) {
         FlashContent *fc = tifiles_content_create_flash(CALC_TI84P);
@@ -137,7 +190,7 @@ int ti84_load_file(TilemCalc *calc, const char *path, Ti84LoadMode mode, Ti84Loa
             tifiles_content_delete_flash(fc);
             return -1;
         }
-        snprintf(result->var_name, sizeof(result->var_name), "%s", fc->name);
+        copy_var_name(result->var_name, sizeof(result->var_name), fc->name);
         result->raw_size = (size_t)fc->data_length;
         result->payload_size = (size_t)fc->data_length;
         if (mode == TI84_LOAD_MODE_LINK && fc->data_part && fc->data_length > 0) {
@@ -162,7 +215,7 @@ int ti84_load_file(TilemCalc *calc, const char *path, Ti84LoadMode mode, Ti84Loa
 
         if (fc && tifiles_file_read_regular(path, fc) == 0 && fc->num_entries > 0 && fc->entries[0]) {
             VarEntry *ve = fc->entries[0];
-            snprintf(result->var_name, sizeof(result->var_name), "%s", ve->name);
+            copy_var_name(result->var_name, sizeof(result->var_name), ve->name);
             if (ve->size > 2 && ve->data) {
                 /* First 2 bytes of .8xp var data are the little-endian payload length */
                 size_t declared = (size_t)ve->data[0] | ((size_t)ve->data[1] << 8);

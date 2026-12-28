@@ -24,6 +24,10 @@ typedef struct {
     char error[128];
 } Ti84LoadResult;
 
+/* Initialize and shut down libtifiles2 once per process. */
+void ti84_loader_init(void);
+void ti84_loader_exit(void);
+
 /* Load a .8xp or .8xk file into the calculator using libtifiles2 (with raw TI-83F fallback).
  * Returns 0 on success, -1 on error (details in result->error). */
 int ti84_load_file(TilemCalc *calc, const char *path, Ti84LoadMode mode, Ti84LoadResult *result);
