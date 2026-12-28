@@ -56,20 +56,15 @@ The script:
 2. Assembles `tools/z80-toolchain/examples/hello.asm` into a temporary `.8xp` file (using `-N -T`).
 3. Verifies the TI-83+/84+ `**TI83F*` magic header, `1a0a00` secondary signature, data section length, variable type (`0x05`/`0x06`), `BB 6D` assembly token prefix, and 16-bit little-endian checksum.
 
-## Using `ti83plus.inc` (licensing note)
+## Using `ti83plus.inc`
 
-**Do not commit `ti83plus.inc` into this repository.** As documented in Ticket 29 (`research/linux-z80-toolchain.md`), classic `ti83plus.inc` carries a Texas Instruments copyright notice rather than an open-source license.
-
-- **Small examples in this repo** (like `examples/hello.asm`) define only the exact numeric OS entry points they need.
-- **Full local builds** can fetch `ti83plus.inc` externally into a gitignored folder (`tools/z80-toolchain/inc/ti83plus.inc`) from either:
-  - `spasm-ng`: `inc/ti83plus.inc` inside `$HOME/work/build-spasm-ng/`
-  - WikiTI: `https://wikiti.brandonw.net/index.php?title=83Plus:OS:ti83plus.inc`
-
-Pass the directory to `spasm` with `-I`:
+`tools/z80-toolchain/inc/ti83plus.inc` is included in this repository with the original Texas Instruments copyright notice intact so agents and contributors can assemble directly with `-I`:
 
 ```bash
 spasm -I tools/z80-toolchain/inc myprog.asm myprog.8xp
 ```
+
+Minimal standalone smoke tests (like `examples/hello.asm`) also work with inline numeric equates alone.
 
 ## Signing a Flash app (`.8xk`)
 
