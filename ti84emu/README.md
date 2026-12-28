@@ -1,0 +1,129 @@
+# `ti84emu` — Headless Linux TI-84+ (Z80) Emulator CLI
+
+A thin, headless C CLI wrapper around **TilEm2's `libtilemcore`** (`emu/`, **LGPL-2.1+**) with zero GTK or X11 dependencies. Built so AI agents and CI scripts can load monochrome TI-84+ ROMs and `.8xp`/`.8xk` files, press hardware keys (including held keys and multi-key chords), run to cycle/time/PC breakpoints, capture both **16×8 `textShadow` ASCII (`$8508`)** and **96×64 monochrome LCD images (PBM/PNG)**, inspect Z80 registers and RAM, and search across all Flash ROM and RAM pages.
+
+## Build & Install
+
+### Requirements (Linux)
+
+- `gcc`, `make`, `pkg-config`
+- `libpng-dev` (for `--screen-png`)
+- `libtifiles-dev` (pulls in `libticonv-dev` and `libglib2.0-dev` for `.8xp`/`.8xk` parsing)
+- `python3` (for running the synthetic-ROM test suite)
+
+On Debian/Ubuntu:
+
+```bash
+sudo apt-get install -y build-essential pkg-config libpng-dev libtifiles-dev python3
+```
+
+No GTK, X11, or display server is required.
+
+### Build, Test, Install
+
+```bash
+make -C tools/ti84emu          # builds build/libtilemcore.a and build/ti84emu
+make -C tools/ti84emu test     # runs automated synthetic-ROM test suite (7 tests)
+make -C tools/ti84emu install  # installs to $HOME/.local/bin/ti84emu
+make -C tools/ti84emu clean    # removes build/
+```
+
+## CLI Usage
+
+```text
+ti84emu --rom <path> [global options] [ordered actions...]
+```
+
+Actions are **repeatable** and execute in **exact CLI order**, so an agent can boot, press a key, run, capture, press another key, and capture again in a single invocation.
+
+### Global Options
+
+| Flag | Description |
+| :--- | :--- |
+| `--rom <path>` | TI-84+ `.rom` image (required unless `--list-keys` / `--help` / `--version`). |
+| `--sav <path>` | Optional TilEm `.sav` state file. |
+| `--model <id\|name>` | Calculator model: `ti84p` (default, `'4'`), `ti84pse` (`'z'`), `ti83p` (`'p'`), `ti83pse` (`'s'`), `ti83` (`'3'`). |
+| `--load-mode <ram\|link>` | `.8xp` loading mode: `ram` (default; injects `AsmPrgm` payload to `$9D95` `userMem` for headless testing) or `link` (queues raw bytes on virtual GrayLink port). |
+| `--hold-ms <ms>` | Default duration for `--key` / `--keys` taps (default: `50`). |
+| `--json` | Emit structured JSON output (`{"model":...,"rom":...,"results":[...],"ok":true}`). |
+| `--quiet` | Suppress `libtilemcore` warning messages on `stderr`. |
+| `--list-keys` | List all 50 supported TI-84+ hardware key names and exit. |
+| `--version` | Print version and exit. |
+| `-h`, `--help` | Show CLI help and exit. |
+
+### Ordered Actions
+
+| Flag | Description |
+| :--- | :--- |
+| `--load <file.8xp\|.8xk>` | Parse via `libtifiles2` (with raw TI-83F fallback for `.8xp`) and load via `--load-mode`. |
+| `--reset` | Reset CPU and calculator hardware. |
+| `--break <addr>` | Add a PC execution breakpoint (hex, e.g. `0080`, `$4000`, `0x9D95`). |
+| `--clear-breaks` | Remove all active breakpoints. |
+| `--run-cycles <N>` | Execute up to `N` Z80 clock cycles (stops early on breakpoint/exception). |
+| `--run-ms <ms>` | Execute up to `<ms>` milliseconds (stops early on breakpoint/exception). |
+| `--key <name>` | Tap a hardware key (press → hold `--hold-ms` → release). |
+| `--key-down <name>` | Press and hold a hardware key (port `$01` matrix / `ON` line). |
+| `--key-up <name>` | Release a hardware key. |
+| `--keys <seq>` | Comma-separated key sequence; join with `+` for simultaneous chords (e.g. `UP,ENTER` or `2ND+UP,CLEAR`). |
+| `--screen-text` | Dump 16×8 ASCII grid from `textShadow` at `$8508`–`$8587` (**not** `$86E8`). |
+| `--screen-pbm <path>` | Capture 96×64 monochrome LCD framebuffer as binary PBM (`P4`). |
+| `--screen-png <path>` | Capture 96×64 monochrome LCD framebuffer as 8-bit grayscale PNG. |
+| `--regs` | Dump Z80 registers (`AF`, `BC`, `DE`, `HL`, `IX`, `IY`, `SP`, `PC`, shadow regs, `I`, `R`, `IFF1/2`, `IM`, flags) and bank page map. |
+| `--mem <addr>:<len>` | Hex + ASCII dump of Z80 logical address space (e.g. `8508:80`). |
+| `--search <str>` | Search all Flash ROM and RAM pages for ASCII text (prefix `hex:` for bytes). |
+| `--search-hex <bytes>` | Search all Flash ROM and RAM pages for a hex byte pattern (e.g. `DEADBEEF`). |
+
+### Example (JSON Output)
+
+```bash
+ti84emu --quiet --rom ti84p.rom \
+  --break 0080 \
+  --run-cycles 50000 \
+  --key-down UP \
+  --run-cycles 10000 \
+  --screen-text \
+  --screen-png screen.png \
+  --regs \
+  --search "HELLO" \
+  --json
+```
+
+```json
+{
+  "model": "ti84p",
+  "rom": "ti84p.rom",
+  "rom_size": 1048576,
+  "ram_size": 131072,
+  "results": [
+    { "type": "run", "cycles": 50000, "remaining": 49400, "stop": "breakpoint", "PC": "0080" },
+    { "type": "key_down", "key": "UP" },
+    { "type": "screen_text", "addr": "8508", "rows": ["HELLO TI-84+!   ", "..."] },
+    { "type": "screen_png", "path": "screen.png", "width": 96, "height": 64, "ok": true },
+    { "type": "regs", "AF": "4200", "BC": "1234", "DE": "5678", "HL": "9ABC", "IX": "BEEF", "IY": "CAFE", "PC": "0080", "pages": [0, 1, 65, 64] }
+  ],
+  "ok": true
+}
+```
+
+## Implementation Notes
+
+- **Endianness trap (`WORDS_BIGENDIAN`):** TilEm2's `emu/tilem.h` checks `#ifdef WORDS_BIGENDIAN` (not `#if WORDS_BIGENDIAN`). `src/config.h` explicitly uses `#undef WORDS_BIGENDIAN` for little-endian Linux (`x86_64` / `arm64`).
+- **`textShadow` address:** On the TI-83+ / TI-84+, `textShadow` is at **`$8508`–`$8587`** (128 bytes = 16×8 characters), not `$86E8`.
+- **Two `.8xp` load modes:**
+  - `--load-mode ram` (default) strips the `BB 6D` (`AsmPrgm`) token and writes the payload directly to `$9D95` (`userMem`) for fast headless unit tests without requiring a full TI-OS link receive loop.
+  - `--load-mode link` queues bytes through TilEm2's virtual GrayLink port (`tilem_linkport_graylink_send_byte`) for OS-level link transfer testing.
+- **Automated tests without proprietary ROMs:** `tests/gen_test_roms.py` generates tiny, completely open-source synthetic 1 MiB TI-84+ Z80 test ROMs (including a boot trampoline on Flash page `0x3F`) and a synthetic `.8xp` program. No proprietary TI ROMs are committed.
+
+## License & Attribution
+
+- The vendored emulator core under `third_party/tilem-emu/` is **TilEm2 `libtilemcore`** (`emu/` from Debian `tilem_2.0.orig.tar.bz2`), Copyright © 2001 Solignac Julien, Copyright © 2004–2012 Benjamin Moody and the TilEm authors.
+- `libtilemcore` (`emu/`) is licensed under the **GNU Lesser General Public License v2.1 or later (LGPL-2.1+)**; see the file headers in `third_party/tilem-emu/*.c` and `third_party/tilem-emu/tilem.h`. The original top-level TilEm2 `COPYING` file is also preserved in `third_party/tilem-emu/COPYING`.
+
+## Fallback & Reference Projects
+
+If future requirements outgrow this wrapper or require alternative ROM/boot strategies, check these references first:
+
+- **BootFree** — Open-source replacement boot code used to combine an official TI `.8xu` OS upgrade into a bootable TI-84+ `.rom` image (note minor differences from retail boot page `0x3F` bcalls and USB boot routines on page `0x2F`).
+- **WabbitEmu (`sputt/wabbitemu`, MIT)** — https://github.com/sputt/wabbitemu — Strong fallback C core with built-in BootFree support (Linux/libretro feasibility proven by `nbarkhina/numero`).
+- **N84 (`FerdinandoPH/n84`, GPL-3.0)** — https://github.com/FerdinandoPH/n84 — Minimal headless runner (`n84-host`) useful as a simple cross-check prototype.
+- **`siraben/ti84p-re`** — https://github.com/siraben/ti84p-re — Reference workflow running TI-84+ OS v2.55MP under headless TilEm for dynamic tracing and reverse engineering.

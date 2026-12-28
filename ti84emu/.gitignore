@@ -1,0 +1,10 @@
+build/
+*.o
+*.a
+ti84emu
+tests/*.rom
+tests/*.pbm
+tests/*.png
+tests/*.8xp
+tests/*.sav
+__pycache__/
