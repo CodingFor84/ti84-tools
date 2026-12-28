@@ -8,22 +8,21 @@ A thin, headless C CLI wrapper around **TilEm2's `libtilemcore`** (`emu/`, **LGP
 
 - `gcc`, `make`, `pkg-config`
 - `libpng-dev` (for `--screen-png`)
-- `libtifiles-dev` (pulls in `libticonv-dev` and `libglib2.0-dev` for `.8xp`/`.8xk` parsing)
 - `python3` (for running the synthetic-ROM test suite)
 
 On Debian/Ubuntu:
 
 ```bash
-sudo apt-get install -y build-essential pkg-config libpng-dev libtifiles-dev python3
+sudo apt-get install -y build-essential pkg-config libpng-dev python3
 ```
 
-No GTK, X11, or display server is required.
+No GTK, X11, `libtifiles2`, or display server is required.
 
 ### Build, Test, Install
 
 ```bash
 make -C tools/ti84emu          # builds build/libtilemcore.a and build/ti84emu
-make -C tools/ti84emu test     # runs automated synthetic-ROM test suite (7 tests)
+make -C tools/ti84emu test     # runs automated synthetic-ROM test suite (8 tests)
 make -C tools/ti84emu install  # installs to $HOME/.local/bin/ti84emu
 make -C tools/ti84emu clean    # removes build/
 ```
@@ -55,7 +54,7 @@ Actions are **repeatable** and execute in **exact CLI order**, so an agent can b
 
 | Flag | Description |
 | :--- | :--- |
-| `--load <file.8xp\|.8xk>` | Parse via `libtifiles2` (with raw TI-83F fallback for `.8xp`) and load via `--load-mode`. |
+| `--load <file.8xp\|.8xk>` | Parse via bounds-checked pure-C TI-83F (`.8xp`) / TIFL (`.8xk`) parsers and load via `--load-mode`. |
 | `--reset` | Reset CPU and calculator hardware. |
 | `--break <addr>` | Add a PC execution breakpoint (hex, e.g. `0080`, `$4000`, `0x9D95`). |
 | `--clear-breaks` | Remove all active breakpoints. |

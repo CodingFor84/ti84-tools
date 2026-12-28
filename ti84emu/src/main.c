@@ -1086,7 +1086,6 @@ int main(int argc, char **argv)
         fprintf(stdout, "],\"ok\":%s}\n", exit_code == 0 ? "true" : "false");
     }
 
-    ti84_loader_exit();
     tilem_calc_free(calc);
     free(actions);
     return exit_code;

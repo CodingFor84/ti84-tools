@@ -11,8 +11,8 @@ INSTALL_DIR ?= $(HOME)/.local/bin
 CFLAGS ?= -O2 -Wall -Wextra
 EMU_CFLAGS := -O2 -DHAVE_CONFIG_H -I$(SRC_DIR) -I$(EMU_DIR)
 CLI_CFLAGS := $(CFLAGS) -DHAVE_CONFIG_H -I$(SRC_DIR) -I$(EMU_DIR) \
-	$(shell $(PKG_CONFIG) --cflags libpng tifiles2)
-CLI_LDFLAGS := $(shell $(PKG_CONFIG) --libs libpng tifiles2) -lm
+	$(shell $(PKG_CONFIG) --cflags libpng)
+CLI_LDFLAGS := $(shell $(PKG_CONFIG) --libs libpng) -lm
 
 EMU_SRCS := \
 	$(EMU_DIR)/calcs.c \
