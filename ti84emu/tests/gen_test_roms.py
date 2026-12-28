@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Generate tiny synthetic open-source TI-84+ Z80 test ROMs and a test .8xp file.
+
+These ROMs contain zero proprietary TI code. They are strictly minimal Z80
+instruction sequences used to verify tools/ti84emu in automated CI tests.
+"""
+
+from pathlib import Path
+import struct
+
+ROM_SIZE = 1024 * 1024  # 1 MiB (64 x 16 KiB Flash pages, TI-84+ size)
+
+
+class Z80Emitter:
+    def __init__(self, base: int = 0) -> None:
+        self.base = base
+        self.buf = bytearray()
+        self.labels: dict[str, int] = {}
+        self.fixups: list[tuple[int, str, str]] = []
+
+    def pc(self) -> int:
+        return self.base + len(self.buf)
+
+    def label(self, name: str) -> None:
+        self.labels[name] = self.pc()
+
+    def emit(self, *bs: int) -> None:
+        self.buf.extend(bs)
+
+    def emit_bytes(self, data: bytes) -> None:
+        self.buf.extend(data)
+
+    def di(self) -> None:
+        self.emit(0xF3)
+
+    def ld_a_n(self, n: int) -> None:
+        self.emit(0x3E, n & 0xFF)
+
+    def ld_b_n(self, n: int) -> None:
+        self.emit(0x06, n & 0xFF)
+
+    def ld_bc_nn(self, nn: int) -> None:
+        self.emit(0x01, nn & 0xFF, (nn >> 8) & 0xFF)
+
+    def ld_de_nn(self, nn: int) -> None:
+        self.emit(0x11, nn & 0xFF, (nn >> 8) & 0xFF)
+
+    def ld_hl_nn(self, nn: int) -> None:
+        self.emit(0x21, nn & 0xFF, (nn >> 8) & 0xFF)
+
+    def ld_sp_nn(self, nn: int) -> None:
+        self.emit(0x31, nn & 0xFF, (nn >> 8) & 0xFF)
+
+    def ld_ix_nn(self, nn: int) -> None:
+        self.emit(0xDD, 0x21, nn & 0xFF, (nn >> 8) & 0xFF)
+
+    def ld_iy_nn(self, nn: int) -> None:
+        self.emit(0xFD, 0x21, nn & 0xFF, (nn >> 8) & 0xFF)
+
+    def ld_hl_label(self, name: str) -> None:
+        self.emit(0x21)
+        self.fixups.append((len(self.buf), name, "abs16"))
+        self.emit(0x00, 0x00)
+
+    def ld_mem_a(self, addr: int) -> None:
+        self.emit(0x32, addr & 0xFF, (addr >> 8) & 0xFF)
+
+    def out_n_a(self, port: int) -> None:
+        self.emit(0xD3, port & 0xFF)
+
+    def in_a_n(self, port: int) -> None:
+        self.emit(0xDB, port & 0xFF)
+
+    def ldir(self) -> None:
+        self.emit(0xED, 0xB0)
+
+    def bit_b_a(self, b: int) -> None:
+        self.emit(0xCB, 0x47 + (b << 3))
+
+    def jr(self, name: str) -> None:
+        self.emit(0x18)
+        self.fixups.append((len(self.buf), name, "rel8"))
+        self.emit(0x00)
+
+    def jr_z(self, name: str) -> None:
+        self.emit(0x28)
+        self.fixups.append((len(self.buf), name, "rel8"))
+        self.emit(0x00)
+
+    def jr_nz(self, name: str) -> None:
+        self.emit(0x20)
+        self.fixups.append((len(self.buf), name, "rel8"))
+        self.emit(0x00)
+
+    def jp_abs(self, addr: int) -> None:
+        self.emit(0xC3, addr & 0xFF, (addr >> 8) & 0xFF)
+
+    def djnz(self, name: str) -> None:
+        self.emit(0x10)
+        self.fixups.append((len(self.buf), name, "rel8"))
+        self.emit(0x00)
+
+    def pad_to(self, addr: int, fill: int = 0x00) -> None:
+        assert addr >= self.pc(), f"cannot pad backwards: {addr:#x} < {self.pc():#x}"
+        self.buf.extend([fill] * (addr - self.pc()))
+
+    def finish(self) -> bytes:
+        for off, name, kind in self.fixups:
+            target = self.labels[name]
+            if kind == "abs16":
+                self.buf[off] = target & 0xFF
+                self.buf[off + 1] = (target >> 8) & 0xFF
+            elif kind == "rel8":
+                rel = target - (self.base + off + 1)
+                assert -128 <= rel <= 127, f"rel8 out of range for {name}: {rel}"
+                self.buf[off] = rel & 0xFF
+            else:
+                raise ValueError(f"unknown fixup kind: {kind}")
+        return bytes(self.buf)
+
+
+def write_boot_trampoline(rom: bytearray) -> None:
+    """TI-84+ resets with PC=$8000 mapped to Flash boot page 0x3F.
+    Jump straight to OS entry $0000 (Flash page 0x00)."""
+    boot_off = 0x3F * 0x4000
+    rom[boot_off:boot_off + 3] = bytes([0xC3, 0x00, 0x00])  # JP $0000
+
+
+def emit_ram_map(e: Z80Emitter) -> None:
+    """Select memory map mode 0 (port $04), then map RAM page 1 to $8000-$BFFF
+    (port $07 = $81) and RAM page 0 to $C000-$FFFF (port $05 = $00)."""
+    e.ld_a_n(0x00)
+    e.out_n_a(0x04)  # port 4: memory map mode 0
+    e.out_n_a(0x05)  # port 5: RAM page 0 at $C000
+    e.ld_a_n(0x81)
+    e.out_n_a(0x07)  # port 7: RAM page 1 at $8000-$BFFF
+    e.ld_a_n(0x01)
+    e.out_n_a(0x06)  # port 6: Flash page 1 at $4000-$7FFF
+
+
+def build_basic_test_rom(out_path: Path) -> None:
+    """Synthetic ROM testing CPU regs, RAM, textShadow ($8508), LCD ports ($10/$11),
+    breakpoints ($0080), and Flash/RAM byte search markers."""
+    rom = bytearray([0x00] * ROM_SIZE)
+    write_boot_trampoline(rom)
+
+    e = Z80Emitter(0x0000)
+    e.di()
+    emit_ram_map(e)
+    e.ld_sp_nn(0xC000)
+
+    # Turn on LCD, 8-bit mode, X-increment (auto-advance down rows), set contrast
+    e.ld_a_n(0x03)
+    e.out_n_a(0x10)
+    e.ld_a_n(0x01)
+    e.out_n_a(0x10)
+    e.ld_a_n(0x05)
+    e.out_n_a(0x10)
+    e.ld_a_n(0xD8)
+    e.out_n_a(0x10)
+
+    # Draw a crisp 96x64 checkerboard/stripe block on columns 0..1 (16 px wide) x rows 0..31
+    e.ld_a_n(0x80)  # row 0
+    e.out_n_a(0x10)
+    e.ld_a_n(0x20)  # col 0
+    e.out_n_a(0x10)
+    e.ld_b_n(16)
+    e.label("lcd_loop")
+    e.ld_a_n(0xAA)
+    e.out_n_a(0x11)
+    e.ld_a_n(0x55)
+    e.out_n_a(0x11)
+    e.djnz("lcd_loop")
+
+    # Copy "HELLO TI-84+!" to textShadow row 0 ($8508)
+    row0 = b"HELLO TI-84+!"
+    e.ld_hl_label("str_row0")
+    e.ld_de_nn(0x8508)
+    e.ld_bc_nn(len(row0))
+    e.ldir()
+
+    # Copy "ROW 2 OK" to textShadow row 1 ($8518)
+    row1 = b"ROW 2 OK"
+    e.ld_hl_label("str_row1")
+    e.ld_de_nn(0x8518)
+    e.ld_bc_nn(len(row1))
+    e.ldir()
+
+    # Copy "RAM_MARK_42" to RAM at $C100 (for --search testing in RAM)
+    ram_mark = b"RAM_MARK_42"
+    e.ld_hl_label("str_ram")
+    e.ld_de_nn(0xC100)
+    e.ld_bc_nn(len(ram_mark))
+    e.ldir()
+
+    # Load recognizable register values before hitting breakpoint loop at $0080
+    e.ld_bc_nn(0x1234)
+    e.ld_de_nn(0x5678)
+    e.ld_hl_nn(0x9ABC)
+    e.ld_ix_nn(0xBEEF)
+    e.ld_iy_nn(0xCAFE)
+    e.ld_a_n(0x42)
+
+    e.jp_abs(0x0080)
+
+    e.pad_to(0x0080)
+    e.label("halt_loop")
+    e.jr("halt_loop")
+
+    e.label("str_row0")
+    e.emit_bytes(row0)
+    e.label("str_row1")
+    e.emit_bytes(row1)
+    e.label("str_ram")
+    e.emit_bytes(ram_mark)
+
+    code = e.finish()
+    rom[0:len(code)] = code
+
+    # Place search markers on Flash page 0x02 (+0x0100) and page 0x03 (+0x0200)
+    p2_off = 0x02 * 0x4000 + 0x0100
+    rom[p2_off:p2_off + 13] = b"FLASH_MARK_P2"
+    p3_off = 0x03 * 0x4000 + 0x0200
+    rom[p3_off:p3_off + 4] = bytes([0xDE, 0xAD, 0xBE, 0xEF])
+
+    out_path.write_bytes(rom)
+
+
+def build_keypad_test_rom(out_path: Path) -> None:
+    """Synthetic ROM polling hardware keypad port $01 continuously.
+
+    Group $FE (arrow keys): writes raw port $01 value to $8000, and sets
+      $8508 = 'U' / '.', $8509 = 'D' / '.', $850A = 'L' / '.', $850B = 'R' / '.'.
+    Group $BF (2ND key = bit 5): writes raw port $01 value to $8001, and sets
+      $850C = '2' / '.'.
+    """
+    rom = bytearray([0x00] * ROM_SIZE)
+    write_boot_trampoline(rom)
+
+    e = Z80Emitter(0x0000)
+    e.di()
+    emit_ram_map(e)
+    e.ld_sp_nn(0xC000)
+
+    e.label("poll_loop")
+    # --- Arrow group ($FE) ---
+    e.ld_a_n(0xFE)
+    e.out_n_a(0x01)
+    e.in_a_n(0x01)
+    e.ld_mem_a(0x8000)
+
+    # Save port $01 value in B
+    e.emit(0x47)  # LD B, A
+
+    def emit_key_check(bit: int, addr: int, ch: str, tag: str) -> None:
+        e.emit(0x78)  # LD A, B
+        e.bit_b_a(bit)
+        e.jr_z(f"{tag}_dn")
+        e.ld_a_n(ord("."))
+        e.jr(f"{tag}_st")
+        e.label(f"{tag}_dn")
+        e.ld_a_n(ord(ch))
+        e.label(f"{tag}_st")
+        e.ld_mem_a(addr)
+
+    emit_key_check(3, 0x8508, "U", "up")
+    emit_key_check(0, 0x8509, "D", "dn")
+    emit_key_check(1, 0x850A, "L", "lt")
+    emit_key_check(2, 0x850B, "R", "rt")
+
+    # --- 2ND group ($BF, bit 5) ---
+    e.ld_a_n(0xBF)
+    e.out_n_a(0x01)
+    e.in_a_n(0x01)
+    e.ld_mem_a(0x8001)
+    e.emit(0x47)  # LD B, A
+    emit_key_check(5, 0x850C, "2", "sec")
+
+    e.jr("poll_loop")
+
+    code = e.finish()
+    rom[0:len(code)] = code
+    out_path.write_bytes(rom)
+
+
+def build_test_8xp(out_path: Path) -> None:
+    """Build a valid TI-83F .8xp file with AsmPrgm (BB 6D) + tiny Z80 stub."""
+    asm_payload = bytes([0xBB, 0x6D, 0x3E, 0x99, 0xD3, 0x00, 0xC9])
+    var_data = struct.pack("<H", len(asm_payload)) + asm_payload
+
+    name = b"TSTPRG\x00\x00"  # 8 bytes
+    entry = (
+        struct.pack("<HHB", 0x000D, len(var_data), 0x06)  # flag=0x0D, data_len, type=PROTPRGM
+        + name
+        + struct.pack("<BBH", 0x00, 0x00, len(var_data))  # ver, archived, data_len copy
+        + var_data
+    )
+
+    comment = b"ti84emu synthetic test program".ljust(42, b"\x00")[:42]
+    header = (
+        b"**TI83F*"
+        + bytes([0x1A, 0x0A, 0x00])
+        + comment
+        + struct.pack("<H", len(entry))
+    )
+    checksum = sum(entry) & 0xFFFF
+    out_path.write_bytes(header + entry + struct.pack("<H", checksum))
+
+
+def main() -> None:
+    here = Path(__file__).resolve().parent
+    build_basic_test_rom(here / "basic_test.rom")
+    build_keypad_test_rom(here / "keypad_test.rom")
+    build_test_8xp(here / "test_prog.8xp")
+    print(f"Generated synthetic test ROMs and test_prog.8xp in {here}")
+
+
+if __name__ == "__main__":
+    main()
