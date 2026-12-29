@@ -133,6 +133,8 @@ def main() -> int:
         keypad_rom = tmp / "keypad_test.rom"
         halted_rom = tmp / "halted_test.rom"
         ocr_rom = tmp / "ocr_test.rom"
+        crash_exc_rom = tmp / "crash_exc_test.rom"
+        ram_cleared_rom = tmp / "ram_cleared_test.rom"
         test_8xp = tmp / "test_prog.8xp"
         out_pbm = tmp / "out_screen.pbm"
         out_png = tmp / "out_screen.png"
@@ -511,7 +513,125 @@ def main() -> int:
             assert expected in ocr_txt_res.stdout, f"missing {expected!r} in:\n{ocr_txt_res.stdout}"
         print("  OK: --screen-ocr text and JSON verified (normal, inverted, left-pad bar, solid cursor, bridged title)")
 
-    print("ALL 12 TESTS PASSED!")
+        print("[13/14] Testing hardware exception crash detection, forensics preservation & --allow-crash...")
+        exc_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(crash_exc_rom),
+                "--run-cycles", "50000",
+                "--run-cycles", "50000",  # must be skipped after crash
+                "--regs",                 # must still execute for forensics
+                "--json",
+            ],
+            check=False,
+        )
+        assert exc_res.returncode == 3, f"expected rc=3, got {exc_res.returncode}\nstderr={exc_res.stderr}"
+        assert "ti84emu: CRASH DETECTED (exception:ram_exec" in exc_res.stderr, exc_res.stderr
+        exc_doc = json.loads(exc_res.stdout)
+        assert exc_doc["crash"] is True, exc_doc
+        assert exc_doc["crash_reason"] == "exception:ram_exec", exc_doc
+        assert exc_doc["ram_reset"] is False, exc_doc
+        assert exc_doc["ok"] is False, exc_doc
+        exc_runs = [r for r in exc_doc["results"] if r["type"] == "run"]
+        assert len(exc_runs) == 1, f"trailing --run-cycles should be skipped after crash: {exc_doc['results']}"
+        assert exc_runs[0]["stop"] == "exception:ram_exec", exc_runs[0]
+        exc_regs = [r for r in exc_doc["results"] if r["type"] == "regs"]
+        assert len(exc_regs) == 1, f"trailing --regs should still run for forensics: {exc_doc['results']}"
+        assert exc_regs[0]["BC"] == "DEAD", exc_regs[0]
+        assert exc_regs[0]["DE"] == "BEEF", exc_regs[0]
+        assert exc_regs[0]["AF"][:2] == "77", exc_regs[0]
+
+        # --allow-crash keeps exit code 0 and ok=true while still reporting crash=true and stderr banner.
+        allow_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--allow-crash",
+                "--rom", str(crash_exc_rom),
+                "--run-cycles", "50000",
+                "--json",
+            ],
+            check=False,
+        )
+        assert allow_res.returncode == 0, f"expected rc=0 with --allow-crash, got {allow_res.returncode}"
+        assert "ti84emu: CRASH DETECTED (exception:ram_exec" in allow_res.stderr, allow_res.stderr
+        allow_doc = json.loads(allow_res.stdout)
+        assert allow_doc["crash"] is True and allow_doc["ok"] is True, allow_doc
+        print("  OK: exception:ram_exec -> rc=3, regs preserved (BC=DEAD, DE=BEEF, A=77), --allow-crash -> rc=0")
+
+        print("[14/14] Testing silent 'RAM cleared' detection (cold-boot guard vs --load / --sav)...")
+        # Cold boot (no --sav, no --load): must NOT false-fail.
+        cold_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(ram_cleared_rom),
+                "--run-cycles", "500000",
+                "--screen-ocr",
+                "--json",
+            ],
+            check=False,
+        )
+        assert cold_res.returncode == 0, f"cold boot false-failed with rc={cold_res.returncode}\nstderr={cold_res.stderr}"
+        cold_doc = json.loads(cold_res.stdout)
+        assert cold_doc["crash"] is False and cold_doc["ram_reset"] is False and cold_doc["ok"] is True, cold_doc
+        cold_ocr = [r for r in cold_doc["results"] if r["type"] == "screen_ocr"][0]
+        assert "RAM cleared" in cold_ocr["rows"][3], cold_ocr["rows"]
+
+        # After --load: must flag crash=true, ram_reset=true, exit code 3, trailing --regs still emitted.
+        load_rc_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(ram_cleared_rom),
+                "--load", str(test_8xp),
+                "--run-cycles", "500000",
+                "--run-cycles", "1000",  # must be skipped after crash
+                "--regs",
+                "--json",
+            ],
+            check=False,
+        )
+        assert load_rc_res.returncode == 3, f"expected rc=3 after --load RAM cleared, got {load_rc_res.returncode}"
+        assert "ti84emu: CRASH DETECTED (ram_reset" in load_rc_res.stderr, load_rc_res.stderr
+        load_rc_doc = json.loads(load_rc_res.stdout)
+        assert load_rc_doc["crash"] is True, load_rc_doc
+        assert load_rc_doc["ram_reset"] is True, load_rc_doc
+        assert load_rc_doc["crash_reason"] == "ram_reset", load_rc_doc
+        assert load_rc_doc["ok"] is False, load_rc_doc
+        assert len([r for r in load_rc_doc["results"] if r["type"] == "run"]) == 1, load_rc_doc["results"]
+        assert len([r for r in load_rc_doc["results"] if r["type"] == "regs"]) == 1, load_rc_doc["results"]
+
+        # After --sav: save a clean state, then boot ram_cleared_rom from it -> must flag ram_reset.
+        rc_sav = tmp / "ram_cleared_boot.sav"
+        run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(ram_cleared_rom),
+                "--save-state", str(rc_sav),
+                "--json",
+            ],
+        )
+        sav_rc_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(ram_cleared_rom),
+                "--sav", str(rc_sav),
+                "--run-cycles", "500000",
+                "--json",
+            ],
+            check=False,
+        )
+        assert sav_rc_res.returncode == 3, f"expected rc=3 after --sav RAM cleared, got {sav_rc_res.returncode}"
+        sav_rc_doc = json.loads(sav_rc_res.stdout)
+        assert sav_rc_doc["crash"] is True and sav_rc_doc["ram_reset"] is True, sav_rc_doc
+        assert sav_rc_doc["crash_reason"] == "ram_reset" and sav_rc_doc["ok"] is False, sav_rc_doc
+        print("  OK: cold-boot allowed (rc=0); --load & --sav 'RAM cleared' flagged (rc=3, ram_reset=true)")
+
+    print("ALL 14 TESTS PASSED!")
     return 0
 
 

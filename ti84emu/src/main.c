@@ -185,6 +185,7 @@ static void print_usage(FILE *out)
         "  --load-mode <ram|link>  .8xp load mode (default: ram -> $9D95 userMem)\n"
         "  --hold-ms <ms>          Default key tap hold duration in ms (default: 50)\n"
         "  --auto-wait             Wait until idle (up to 5000 ms) after each --key/--keys step\n"
+        "  --allow-crash           Report crashes/RAM resets but exit 0 (ok=true in JSON)\n"
         "  --json                  Emit structured JSON output\n"
         "  --quiet                 Suppress libtilemcore warning logs on stderr\n"
         "  --list-keys             List all supported hardware key names and exit\n"
@@ -339,6 +340,32 @@ static void json_escape(FILE *out, const char *s)
     fputc('"', out);
 }
 
+#define CRASH_STOP_MASK (TILEM_STOP_EXCEPTION | TILEM_STOP_INVALID_INST | TILEM_STOP_UNDOCUMENTED_INST)
+#define WAIT_STOP_MASK  (TILEM_STOP_BREAKPOINT | CRASH_STOP_MASK)
+
+typedef struct {
+    int detected;
+    int ram_reset;
+    char reason[128];
+    word pc;
+} CrashState;
+
+static int is_execution_action(ActionKind kind)
+{
+    switch (kind) {
+        case ACT_RUN_CYCLES:
+        case ACT_RUN_MS:
+        case ACT_WAIT_IDLE:
+        case ACT_KEY:
+        case ACT_KEY_DOWN:
+        case ACT_KEY_UP:
+        case ACT_KEYS:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 static const char *stop_reason_str(dword reason)
 {
     if (reason == TILEM_STOP_TIMEOUT) {
@@ -348,15 +375,150 @@ static const char *stop_reason_str(dword reason)
         return "breakpoint";
     }
     if (reason & TILEM_STOP_INVALID_INST) {
-        return "invalid_inst";
+        return "invalid_instruction";
     }
     if (reason & TILEM_STOP_UNDOCUMENTED_INST) {
-        return "undocumented_inst";
+        return "undocumented_instruction";
     }
     if (reason & TILEM_STOP_EXCEPTION) {
         return "exception";
     }
     return "other";
+}
+
+/* Format stop and hardware exception bits into a descriptive label such as
+ * "exception:ram_exec" or "exception:flash_exec,instruction". */
+static const char *format_exception_reason(dword stop, dword exc, char *buf, size_t n)
+{
+    if (!buf || n == 0) {
+        return stop_reason_str(stop);
+    }
+    if (stop & TILEM_STOP_EXCEPTION) {
+        static const struct {
+            dword bit;
+            const char *name;
+        } exc_names[] = {
+            { TILEM_EXC_RAM_EXEC,    "ram_exec" },
+            { TILEM_EXC_FLASH_EXEC,  "flash_exec" },
+            { TILEM_EXC_FLASH_WRITE, "flash_write" },
+            { TILEM_EXC_INSTRUCTION, "instruction" }
+        };
+        size_t pos = 0;
+        size_t i;
+        int count = 0;
+        int written = snprintf(buf, n, "exception:");
+        if (written > 0 && (size_t)written < n) {
+            pos = (size_t)written;
+        } else {
+            buf[n - 1] = '\0';
+            return buf;
+        }
+        for (i = 0; i < sizeof(exc_names) / sizeof(exc_names[0]); i++) {
+            if (exc & exc_names[i].bit) {
+                written = snprintf(buf + pos, n - pos, "%s%s",
+                                   count > 0 ? "," : "", exc_names[i].name);
+                if (written > 0 && (size_t)written < n - pos) {
+                    pos += (size_t)written;
+                }
+                count++;
+            }
+        }
+        if (count == 0) {
+            snprintf(buf + pos, n - pos, "unknown");
+        }
+        return buf;
+    }
+    snprintf(buf, n, "%s", stop_reason_str(stop));
+    return buf;
+}
+
+static void record_crash(CrashState *cs, const char *reason, word pc, int is_ram_reset)
+{
+    if (!cs || cs->detected) {
+        return;
+    }
+    cs->detected = 1;
+    cs->ram_reset = is_ram_reset ? 1 : 0;
+    cs->pc = pc;
+    snprintf(cs->reason, sizeof(cs->reason), "%s", reason ? reason : "unknown");
+    /* Always emit crash banner to stderr even under --quiet. */
+    fprintf(stderr, "ti84emu: CRASH DETECTED (%s, PC=%04X)\n", cs->reason, (unsigned)cs->pc);
+}
+
+/* Portable ASCII case-insensitive substring check (no strcasestr dependency). */
+static int str_contains_ci(const char *haystack, const char *needle)
+{
+    size_t nlen;
+    if (!haystack || !needle) {
+        return 0;
+    }
+    nlen = strlen(needle);
+    if (nlen == 0) {
+        return 1;
+    }
+    for (; *haystack; haystack++) {
+        size_t i;
+        for (i = 0; i < nlen; i++) {
+            if (haystack[i] == '\0') {
+                return 0;
+            }
+            if (tolower((unsigned char)haystack[i]) != tolower((unsigned char)needle[i])) {
+                break;
+            }
+        }
+        if (i == nlen) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int check_lcd_ram_reset(TilemCalc *calc, int *booted_context, CrashState *cs)
+{
+    Ti84OcrResult ocr;
+    int r;
+    int has_ram_cleared = 0;
+    int has_non_blank = 0;
+
+    if (!booted_context || !cs || cs->detected) {
+        return cs ? cs->detected : 0;
+    }
+    if (ti84_ocr_lcd(calc, &ocr) != 0) {
+        return 0;
+    }
+    for (r = 0; r < TI84_TEXT_ROWS; r++) {
+        const char *p = ocr.rows[r];
+        if (str_contains_ci(p, "RAM cleared")) {
+            has_ram_cleared = 1;
+        }
+        for (; *p; p++) {
+            if (*p != ' ') {
+                has_non_blank = 1;
+                break;
+            }
+        }
+    }
+    if (has_ram_cleared) {
+        if (*booted_context) {
+            record_crash(cs, "ram_reset", calc->z80.r.pc.w.l, 1);
+            return 1;
+        }
+    } else if (has_non_blank) {
+        *booted_context = 1;
+    }
+    return 0;
+}
+
+static int check_exec_crash(TilemCalc *calc, dword stop, dword exc,
+                            int *booted_context, CrashState *cs)
+{
+    if (cs && !cs->detected && (stop & CRASH_STOP_MASK)) {
+        char reason[128];
+        format_exception_reason(stop, exc, reason, sizeof(reason));
+        record_crash(cs, reason, calc->z80.r.pc.w.l, 0);
+        return 1;
+    }
+    return check_lcd_ram_reset(calc, booted_context, cs);
 }
 
 static void emit_regs(FILE *out, TilemCalc *calc, int json_mode)
@@ -611,6 +773,9 @@ typedef struct {
     uint32_t elapsed_ms;
     uint32_t max_ms;
     const char *stop;
+    char stop_buf[128];
+    dword raw_stop;
+    dword exception;
     word pc;
 } WaitIdleResult;
 
@@ -646,7 +811,8 @@ static int run_wait_idle(TilemCalc *calc, uint32_t max_ms, WaitIdleResult *out)
     uint32_t elapsed_ms = 0;
     int has_prev = 0;
     int idle_slices = 0;
-    const char *stop_str = "timeout";
+    dword raw_stop = 0;
+    dword exc = 0;
 
     prev = tilem_lcd_buffer_new();
     curr = tilem_lcd_buffer_new();
@@ -655,6 +821,8 @@ static int run_wait_idle(TilemCalc *calc, uint32_t max_ms, WaitIdleResult *out)
         if (curr) tilem_lcd_buffer_free(curr);
         return -1;
     }
+
+    snprintf(out->stop_buf, sizeof(out->stop_buf), "timeout");
 
     while (elapsed_ms < max_ms) {
         uint32_t slice_ms = max_ms - elapsed_ms;
@@ -667,8 +835,10 @@ static int run_wait_idle(TilemCalc *calc, uint32_t max_ms, WaitIdleResult *out)
         stop = tilem_z80_run_time(calc, (int)(slice_ms * 1000u), &remaining_us);
         elapsed_ms += slice_ms;
 
-        if (stop & (TILEM_STOP_BREAKPOINT | TILEM_STOP_INVALID_INST | TILEM_STOP_UNDOCUMENTED_INST)) {
-            stop_str = stop_reason_str(stop);
+        if (stop & WAIT_STOP_MASK) {
+            raw_stop = stop;
+            exc = calc->z80.exception;
+            format_exception_reason(stop, exc, out->stop_buf, sizeof(out->stop_buf));
             break;
         }
 
@@ -680,7 +850,7 @@ static int run_wait_idle(TilemCalc *calc, uint32_t max_ms, WaitIdleResult *out)
                 idle_slices = 1;
             }
             if (idle_slices >= WAIT_IDLE_CONSECUTIVE_SLICES) {
-                stop_str = "idle";
+                snprintf(out->stop_buf, sizeof(out->stop_buf), "idle");
                 break;
             }
         } else {
@@ -700,37 +870,80 @@ static int run_wait_idle(TilemCalc *calc, uint32_t max_ms, WaitIdleResult *out)
 
     out->elapsed_ms = elapsed_ms;
     out->max_ms = max_ms;
-    out->stop = stop_str;
+    out->stop = out->stop_buf;
+    out->raw_stop = raw_stop;
+    out->exception = exc;
     out->pc = calc->z80.r.pc.w.l;
     return 0;
 }
 
 static int run_key_tap(TilemCalc *calc, const char *name, int hold_ms,
-                       int auto_wait, WaitIdleResult *wait_out)
+                       int auto_wait, WaitIdleResult *wait_out,
+                       dword *stop_out, dword *exc_out)
 {
     int sc = ti84_key_from_name(name);
     int remaining = 0;
+    dword stop;
+    dword exc;
+
+    if (stop_out) {
+        *stop_out = 0;
+    }
+    if (exc_out) {
+        *exc_out = 0;
+    }
     if (sc < 0) {
         fprintf(stderr, "ti84emu: unknown key name '%s' (use --list-keys)\n", name);
         return -1;
     }
     tilem_keypad_press_key(calc, sc);
-    tilem_z80_run_time(calc, hold_ms * 1000, &remaining);
+    stop = tilem_z80_run_time(calc, hold_ms * 1000, &remaining);
+    exc = calc->z80.exception;
     tilem_keypad_release_key(calc, sc);
+
+    if (stop & WAIT_STOP_MASK) {
+        if (stop_out) {
+            *stop_out = stop;
+        }
+        if (exc_out) {
+            *exc_out = exc;
+        }
+        /* Do not enter auto_wait: another run call would clear z80->exception and run past crash. */
+        if (wait_out) {
+            wait_out->elapsed_ms = 0;
+            wait_out->max_ms = auto_wait ? DEFAULT_WAIT_IDLE_MS : 0;
+            wait_out->raw_stop = stop;
+            wait_out->exception = exc;
+            wait_out->pc = calc->z80.r.pc.w.l;
+            format_exception_reason(stop, exc, wait_out->stop_buf, sizeof(wait_out->stop_buf));
+            wait_out->stop = wait_out->stop_buf;
+        }
+        return 0;
+    }
+
     if (auto_wait) {
         WaitIdleResult wr;
         if (run_wait_idle(calc, DEFAULT_WAIT_IDLE_MS, &wr) != 0) {
             return -1;
         }
+        if (stop_out) {
+            *stop_out = wr.raw_stop;
+        }
+        if (exc_out) {
+            *exc_out = wr.exception;
+        }
         if (wait_out) {
             *wait_out = wr;
+            wait_out->stop = wait_out->stop_buf;
         }
     }
     return 0;
 }
 
 static int run_key_sequence(TilemCalc *calc, const char *seq, int hold_ms,
-                            int auto_wait, uint32_t *total_wait_ms, const char **last_wait_stop)
+                            int auto_wait, uint32_t *total_wait_ms,
+                            char *last_wait_stop, size_t last_wait_stop_len,
+                            dword *stop_out, dword *exc_out)
 {
     char *copy = strdup(seq);
     char *save_tok = NULL;
@@ -738,8 +951,14 @@ static int run_key_sequence(TilemCalc *calc, const char *seq, int hold_ms,
     if (total_wait_ms) {
         *total_wait_ms = 0;
     }
-    if (last_wait_stop) {
-        *last_wait_stop = NULL;
+    if (last_wait_stop && last_wait_stop_len > 0) {
+        last_wait_stop[0] = '\0';
+    }
+    if (stop_out) {
+        *stop_out = 0;
+    }
+    if (exc_out) {
+        *exc_out = 0;
     }
     if (!copy) {
         return -1;
@@ -752,6 +971,8 @@ static int run_key_sequence(TilemCalc *calc, const char *seq, int hold_ms,
         char *save_plus = NULL;
         char *part = strtok_r(tok, "+", &save_plus);
         int i, remaining = 0;
+        dword stop;
+        dword exc;
         while (part && count < 8) {
             int sc = ti84_key_from_name(part);
             if (sc < 0) {
@@ -765,9 +986,22 @@ static int run_key_sequence(TilemCalc *calc, const char *seq, int hold_ms,
         for (i = 0; i < count; i++) {
             tilem_keypad_press_key(calc, scancodes[i]);
         }
-        tilem_z80_run_time(calc, hold_ms * 1000, &remaining);
+        stop = tilem_z80_run_time(calc, hold_ms * 1000, &remaining);
+        exc = calc->z80.exception;
         for (i = 0; i < count; i++) {
             tilem_keypad_release_key(calc, scancodes[i]);
+        }
+        if (stop & WAIT_STOP_MASK) {
+            if (stop_out) {
+                *stop_out = stop;
+            }
+            if (exc_out) {
+                *exc_out = exc;
+            }
+            if (last_wait_stop && last_wait_stop_len > 0) {
+                format_exception_reason(stop, exc, last_wait_stop, last_wait_stop_len);
+            }
+            break;
         }
         if (auto_wait) {
             WaitIdleResult wr;
@@ -778,11 +1012,17 @@ static int run_key_sequence(TilemCalc *calc, const char *seq, int hold_ms,
             if (total_wait_ms) {
                 *total_wait_ms += wr.elapsed_ms;
             }
-            if (last_wait_stop) {
-                *last_wait_stop = wr.stop;
+            if (last_wait_stop && last_wait_stop_len > 0) {
+                snprintf(last_wait_stop, last_wait_stop_len, "%s", wr.stop_buf);
             }
-            if (strcmp(wr.stop, "idle") != 0 && strcmp(wr.stop, "timeout") != 0) {
-                /* Stop sequence immediately on breakpoint / invalid / undocumented instruction. */
+            if (stop_out) {
+                *stop_out = wr.raw_stop;
+            }
+            if (exc_out) {
+                *exc_out = wr.exception;
+            }
+            if (wr.raw_stop & WAIT_STOP_MASK) {
+                /* Stop sequence immediately on breakpoint / exception / invalid / undocumented instruction. */
                 break;
             }
         }
@@ -800,8 +1040,12 @@ int main(int argc, char **argv)
     Ti84LoadMode load_mode = TI84_LOAD_MODE_RAM;
     int hold_ms = DEFAULT_HOLD_MS;
     int auto_wait = 0;
+    int allow_crash = 0;
     int json_mode = 0;
     int list_keys = 0;
+    int booted_context = 0;
+    CrashState crash;
+    memset(&crash, 0, sizeof(crash));
 
     Action *actions = NULL;
     size_t n_actions = 0;
@@ -834,6 +1078,8 @@ int main(int argc, char **argv)
             list_keys = 1;
         } else if (strcmp(a, "--auto-wait") == 0) {
             auto_wait = 1;
+        } else if (strcmp(a, "--allow-crash") == 0) {
+            allow_crash = 1;
         } else if (strcmp(a, "--json") == 0) {
             json_mode = 1;
         } else if (strcmp(a, "--quiet") == 0) {
@@ -982,7 +1228,16 @@ int main(int argc, char **argv)
     fclose(rom_fp);
     if (sav_fp) {
         fclose(sav_fp);
+        booted_context = 1;
     }
+
+    /* Break on hardware exceptions and invalid instructions, and set
+     * TILEM_Z80_IGNORE_EXCEPTIONS so libtilemcore does NOT call tilem_calc_reset()
+     * and wipe crashing PC/registers/RAM before forensics run.
+     * Deliberately do NOT set TILEM_Z80_BREAK_UNDOCUMENTED. */
+    calc->z80.emuflags |= TILEM_Z80_BREAK_EXCEPTIONS
+                        | TILEM_Z80_IGNORE_EXCEPTIONS
+                        | TILEM_Z80_BREAK_INVALID;
 
     int emitted_count = 0;
 
@@ -1001,6 +1256,10 @@ int main(int argc, char **argv)
     for (i = 0; i < n_actions; i++) {
         Action act = actions[i];
 
+        if (crash.detected && is_execution_action(act.kind)) {
+            continue;
+        }
+
         switch (act.kind) {
             case ACT_LOAD: {
                 Ti84LoadResult lr;
@@ -1015,6 +1274,7 @@ int main(int argc, char **argv)
                     exit_code = 1;
                     break;
                 }
+                booted_context = 1;
                 if (json_mode) {
                     JSON_SEP();
                     fputs("{\"type\":\"load\",\"ok\":true,\"path\":", stdout);
@@ -1039,6 +1299,7 @@ int main(int argc, char **argv)
             }
             case ACT_RESET:
                 tilem_calc_reset(calc);
+                booted_context = 0;
                 if (json_mode) {
                     JSON_SEP();
                     fputs("{\"type\":\"reset\",\"ok\":true}", stdout);
@@ -1134,6 +1395,8 @@ int main(int argc, char **argv)
                 uint32_t cycles = 0;
                 int remaining = 0;
                 dword stop;
+                dword exc;
+                char stop_buf[128];
                 if (parse_u32(act.arg, 10, &cycles) != 0) {
                     char err[128];
                     snprintf(err, sizeof(err), "invalid cycle count '%s'", act.arg);
@@ -1143,24 +1406,29 @@ int main(int argc, char **argv)
                     break;
                 }
                 stop = tilem_z80_run(calc, (int)cycles, &remaining);
+                exc = calc->z80.exception;
+                format_exception_reason(stop, exc, stop_buf, sizeof(stop_buf));
                 if (json_mode) {
                     JSON_SEP();
                     fprintf(stdout,
                             "{\"type\":\"run\",\"cycles\":%u,\"remaining\":%d,"
                             "\"stop\":\"%s\",\"PC\":\"%04X\"}",
-                            (unsigned)cycles, remaining, stop_reason_str(stop),
+                            (unsigned)cycles, remaining, stop_buf,
                             calc->z80.r.pc.w.l);
                 } else {
                     printf("Ran %u cycles (remaining=%d, stop=%s, PC=%04X)\n",
-                           (unsigned)cycles, remaining, stop_reason_str(stop),
+                           (unsigned)cycles, remaining, stop_buf,
                            calc->z80.r.pc.w.l);
                 }
+                check_exec_crash(calc, stop, exc, &booted_context, &crash);
                 break;
             }
             case ACT_RUN_MS: {
                 uint32_t ms = 0;
                 int remaining = 0;
                 dword stop;
+                dword exc;
+                char stop_buf[128];
                 if (parse_u32(act.arg, 10, &ms) != 0) {
                     char err[128];
                     snprintf(err, sizeof(err), "invalid ms count '%s'", act.arg);
@@ -1170,18 +1438,21 @@ int main(int argc, char **argv)
                     break;
                 }
                 stop = tilem_z80_run_time(calc, (int)(ms * 1000u), &remaining);
+                exc = calc->z80.exception;
+                format_exception_reason(stop, exc, stop_buf, sizeof(stop_buf));
                 if (json_mode) {
                     JSON_SEP();
                     fprintf(stdout,
                             "{\"type\":\"run_ms\",\"ms\":%u,\"remaining_us\":%d,"
                             "\"stop\":\"%s\",\"PC\":\"%04X\"}",
-                            (unsigned)ms, remaining, stop_reason_str(stop),
+                            (unsigned)ms, remaining, stop_buf,
                             calc->z80.r.pc.w.l);
                 } else {
                     printf("Ran %u ms (remaining_us=%d, stop=%s, PC=%04X)\n",
-                           (unsigned)ms, remaining, stop_reason_str(stop),
+                           (unsigned)ms, remaining, stop_buf,
                            calc->z80.r.pc.w.l);
                 }
+                check_exec_crash(calc, stop, exc, &booted_context, &crash);
                 break;
             }
             case ACT_WAIT_IDLE: {
@@ -1215,11 +1486,15 @@ int main(int argc, char **argv)
                     printf("Waited %u ms (stop=%s, PC=%04X)\n",
                            (unsigned)wr.elapsed_ms, wr.stop, (unsigned)wr.pc);
                 }
+                check_exec_crash(calc, wr.raw_stop, wr.exception, &booted_context, &crash);
                 break;
             }
             case ACT_KEY: {
-                WaitIdleResult wr = {0, 0, NULL, 0};
-                if (run_key_tap(calc, act.arg, hold_ms, auto_wait, &wr) != 0) {
+                WaitIdleResult wr;
+                dword stop = 0;
+                dword exc = 0;
+                memset(&wr, 0, sizeof(wr));
+                if (run_key_tap(calc, act.arg, hold_ms, auto_wait, &wr, &stop, &exc) != 0) {
                     char err[128];
                     snprintf(err, sizeof(err), "unknown key name '%s'", act.arg);
                     JSON_ERR(err);
@@ -1234,14 +1509,23 @@ int main(int argc, char **argv)
                     if (auto_wait && wr.stop) {
                         fprintf(stdout, ",\"wait_ms\":%u,\"wait_stop\":\"%s\"",
                                 (unsigned)wr.elapsed_ms, wr.stop);
+                    } else if (stop & CRASH_STOP_MASK) {
+                        char stop_buf[128];
+                        format_exception_reason(stop, exc, stop_buf, sizeof(stop_buf));
+                        fprintf(stdout, ",\"stop\":\"%s\"", stop_buf);
                     }
                     fputc('}', stdout);
                 } else if (auto_wait && wr.stop) {
                     printf("Tapped key %s (%d ms, wait=%u ms %s)\n",
                            act.arg, hold_ms, (unsigned)wr.elapsed_ms, wr.stop);
+                } else if (stop & CRASH_STOP_MASK) {
+                    char stop_buf[128];
+                    format_exception_reason(stop, exc, stop_buf, sizeof(stop_buf));
+                    printf("Tapped key %s (%d ms, stop=%s)\n", act.arg, hold_ms, stop_buf);
                 } else {
                     printf("Tapped key %s (%d ms)\n", act.arg, hold_ms);
                 }
+                check_exec_crash(calc, stop, exc, &booted_context, &crash);
                 break;
             }
             case ACT_KEY_DOWN: {
@@ -1288,8 +1572,12 @@ int main(int argc, char **argv)
             }
             case ACT_KEYS: {
                 uint32_t wait_ms = 0;
-                const char *wait_stop = NULL;
-                if (run_key_sequence(calc, act.arg, hold_ms, auto_wait, &wait_ms, &wait_stop) != 0) {
+                char wait_stop[128];
+                dword stop = 0;
+                dword exc = 0;
+                wait_stop[0] = '\0';
+                if (run_key_sequence(calc, act.arg, hold_ms, auto_wait, &wait_ms,
+                                     wait_stop, sizeof(wait_stop), &stop, &exc) != 0) {
                     char err[128];
                     snprintf(err, sizeof(err), "invalid key sequence '%s'", act.arg);
                     JSON_ERR(err);
@@ -1301,17 +1589,26 @@ int main(int argc, char **argv)
                     fputs("{\"type\":\"keys\",\"seq\":", stdout);
                     json_escape(stdout, act.arg);
                     fprintf(stdout, ",\"hold_ms\":%d", hold_ms);
-                    if (auto_wait && wait_stop) {
+                    if (auto_wait && wait_stop[0]) {
                         fprintf(stdout, ",\"wait_ms\":%u,\"wait_stop\":\"%s\"",
                                 (unsigned)wait_ms, wait_stop);
+                    } else if (stop & CRASH_STOP_MASK) {
+                        char stop_buf[128];
+                        format_exception_reason(stop, exc, stop_buf, sizeof(stop_buf));
+                        fprintf(stdout, ",\"stop\":\"%s\"", stop_buf);
                     }
                     fputc('}', stdout);
-                } else if (auto_wait && wait_stop) {
+                } else if (auto_wait && wait_stop[0]) {
                     printf("Sent key sequence: %s (wait=%u ms %s)\n",
                            act.arg, (unsigned)wait_ms, wait_stop);
+                } else if (stop & CRASH_STOP_MASK) {
+                    char stop_buf[128];
+                    format_exception_reason(stop, exc, stop_buf, sizeof(stop_buf));
+                    printf("Sent key sequence: %s (stop=%s)\n", act.arg, stop_buf);
                 } else {
                     printf("Sent key sequence: %s\n", act.arg);
                 }
+                check_exec_crash(calc, stop, exc, &booted_context, &crash);
                 break;
             }
             case ACT_SCREEN_TEXT:
@@ -1428,8 +1725,21 @@ int main(int argc, char **argv)
     #undef JSON_ERR
     #undef JSON_SEP
 
+    if (exit_code == 0 && crash.detected && !allow_crash) {
+        exit_code = 3;
+    }
+
     if (json_mode) {
-        fprintf(stdout, "],\"ok\":%s}\n", exit_code == 0 ? "true" : "false");
+        fputs("],\"crash\":", stdout);
+        fputs(crash.detected ? "true" : "false", stdout);
+        if (crash.detected) {
+            fputs(",\"crash_reason\":", stdout);
+            json_escape(stdout, crash.reason);
+            fprintf(stdout, ",\"crash_pc\":\"%04X\"", (unsigned)crash.pc);
+        }
+        fprintf(stdout, ",\"ram_reset\":%s,\"ok\":%s}\n",
+                crash.ram_reset ? "true" : "false",
+                exit_code == 0 ? "true" : "false");
     }
 
     tilem_calc_free(calc);
