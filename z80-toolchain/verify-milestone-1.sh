@@ -4,11 +4,20 @@ set -euo pipefail
 export PATH="$HOME/.local/node22/bin:$HOME/.local/bin:$PATH"
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 INC_DIR="$SCRIPT_DIR/inc"
 COUNTER_ASM="$SCRIPT_DIR/examples/counter.asm"
 TI84_ROM="${TI84_ROM:-$HOME/.local/share/ti84emu/ti84plus.rom}"
 
-for cmd in spasm ti84emu python3; do
+if [[ -n "${TI84EMU:-}" ]]; then
+  EMU_BIN="$TI84EMU"
+elif [[ -x "$REPO_ROOT/build/ti84emu/ti84emu" ]]; then
+  EMU_BIN="$REPO_ROOT/build/ti84emu/ti84emu"
+else
+  EMU_BIN="ti84emu"
+fi
+
+for cmd in spasm "$EMU_BIN" python3; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "ERROR: '$cmd' not found on PATH ($PATH)." >&2
     exit 1
@@ -100,7 +109,7 @@ fi
 echo "==> [2/2] Running live TI-84+ OS 2.55MP end-to-end checkpoints via Silent Link"
 JSON_OUT="$WORK_DIR/run.json"
 
-ti84emu --quiet --json --rom "$TI84_ROM" \
+"$EMU_BIN" --quiet --json --rom "$TI84_ROM" \
   --run-ms 1000 --key ON --run-ms 2500 --key CLEAR --run-ms 1000 \
   --load-mode link --load "$OUT_8XP" \
   --run-ms 400 \

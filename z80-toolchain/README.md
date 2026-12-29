@@ -2,9 +2,6 @@
 
 This directory holds a minimal, reproducible smoke test for assembling monochrome TI-84+ / TI-83+ Z80 programs (`.8xp`) on Ubuntu Linux x64 using **`spasm-ng`** and signing Flash apps (`.8xk`) with **`rabbitsign`**.
 
-For full background, trade-offs, and licensing notes, see:
-- `.agents/tracks/agent-z80-toolchain/research/linux-z80-toolchain.md` (Ticket 29)
-
 ## What gets installed
 
 - **`spasm`** (`$HOME/.local/bin/spasm`) — built from [alberthdev/spasm-ng](https://github.com/alberthdev/spasm-ng) with `NO_APPSIGN=1` (no OpenSSL/GMP build deps needed).
@@ -48,20 +45,20 @@ From the repository root:
 
 ```bash
 export PATH="$HOME/.local/node22/bin:$HOME/.local/bin:$PATH"
-bash tools/z80-toolchain/smoke-test.sh
+bash z80-toolchain/smoke-test.sh
 ```
 
 The script:
 1. Checks that `spasm`, `rabbitsign`, and `python3` are on `PATH`.
-2. Assembles `tools/z80-toolchain/examples/hello.asm` into a temporary `.8xp` file (using `-N -T`).
+2. Assembles `z80-toolchain/examples/hello.asm` into a temporary `.8xp` file (using `-N -T`).
 3. Verifies the TI-83+/84+ `**TI83F*` magic header, `1a0a00` secondary signature, data section length, variable type (`0x05`/`0x06`), `BB 6D` assembly token prefix, and 16-bit little-endian checksum.
 
 ## Using `ti83plus.inc`
 
-`tools/z80-toolchain/inc/ti83plus.inc` is included in this repository with the original Texas Instruments copyright notice intact so agents and contributors can assemble directly with `-I`:
+`z80-toolchain/inc/ti83plus.inc` is included in this repository with the original Texas Instruments copyright notice intact so contributors can assemble directly with `-I`:
 
 ```bash
-spasm -I tools/z80-toolchain/inc myprog.asm myprog.8xp
+spasm -I z80-toolchain/inc myprog.asm myprog.8xp
 ```
 
 Minimal standalone smoke tests (like `examples/hello.asm`) also work with inline numeric equates alone.

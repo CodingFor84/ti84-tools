@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Cross-platform automated test suite for ti84emu (Linux, macOS, Windows).
+
+Ports all 8 tests from the legacy run-tests.sh into pure Python 3 stdlib so
+CTest runs identically across OSes with zero pip dependencies.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+from pathlib import Path
+
+
+def run_emu(emu: Path, args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(emu), *args],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+
+
+def paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def decode_grayscale_png(png_bytes: bytes) -> tuple[int, int, int, int, bytes]:
+    """Parse a non-interlaced 8-bit grayscale PNG using stdlib only."""
+    if png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+        raise AssertionError("bad PNG signature")
+
+    pos = 8
+    ihdr = None
+    idat = bytearray()
+    while pos + 8 <= len(png_bytes):
+        length, ctype = struct.unpack_from(">I4s", png_bytes, pos)
+        data = png_bytes[pos + 8 : pos + 8 + length]
+        if ctype == b"IHDR":
+            ihdr = struct.unpack(">IIBBBBB", data)
+        elif ctype == b"IDAT":
+            idat.extend(data)
+        elif ctype == b"IEND":
+            break
+        pos += 12 + length
+
+    if ihdr is None:
+        raise AssertionError("missing PNG IHDR chunk")
+    w, h, bit_depth, color_type, compression, flt, interlace = ihdr
+    if (compression, flt, interlace) != (0, 0, 0):
+        raise AssertionError(f"unexpected PNG flags: {(compression, flt, interlace)}")
+    if (bit_depth, color_type) != (8, 0):
+        raise AssertionError(f"expected 8-bit grayscale PNG, got bit_depth={bit_depth}, color_type={color_type}")
+
+    raw = zlib.decompress(bytes(idat))
+    stride = w  # 1 byte per pixel for 8-bit grayscale
+    expected_len = h * (1 + stride)
+    if len(raw) != expected_len:
+        raise AssertionError(f"unexpected PNG raw length: {len(raw)} != {expected_len}")
+
+    pixels = bytearray(w * h)
+    in_pos = 0
+    for y in range(h):
+        ftype = raw[in_pos]
+        in_pos += 1
+        row_out = y * stride
+        prev_out = (y - 1) * stride
+        for x in range(stride):
+            val = raw[in_pos]
+            in_pos += 1
+            a = pixels[row_out + x - 1] if x > 0 else 0
+            b = pixels[prev_out + x] if y > 0 else 0
+            c = pixels[prev_out + x - 1] if (x > 0 and y > 0) else 0
+            if ftype == 0:
+                recon = val
+            elif ftype == 1:
+                recon = (val + a) & 0xFF
+            elif ftype == 2:
+                recon = (val + b) & 0xFF
+            elif ftype == 3:
+                recon = (val + ((a + b) >> 1)) & 0xFF
+            elif ftype == 4:
+                recon = (val + paeth_predictor(a, b, c)) & 0xFF
+            else:
+                raise AssertionError(f"unsupported PNG filter type {ftype}")
+            pixels[row_out + x] = recon
+
+    return w, h, bit_depth, color_type, bytes(pixels)
+
+
+def is_clean_error_rc(rc: int) -> bool:
+    """Reject 0, POSIX signal crashes (< 0 or 128+), and Windows NTSTATUS crashes."""
+    return 0 < rc < 128
+
+
+def main() -> int:
+    script_dir = Path(__file__).resolve().parent
+    if len(sys.argv) >= 2:
+        emu = Path(sys.argv[1]).resolve()
+    else:
+        exe_name = "ti84emu.exe" if os.name == "nt" else "ti84emu"
+        emu = script_dir.parent.parent / "build" / "ti84emu" / exe_name
+
+    if not emu.is_file():
+        print(f"ERROR: ti84emu binary not found at {emu}", file=sys.stderr)
+        return 1
+
+    with tempfile.TemporaryDirectory(prefix="ti84emu_tests_") as td:
+        tmp = Path(td)
+        # Keep generated files inside a temporary directory so running CTest leaves no artifacts.
+        print("[1/8] Generating synthetic open-source Z80 test ROMs and .8xp...")
+        # gen_test_roms.py writes relative to its own directory; copy and run it in tmp.
+        gen_src = (script_dir / "gen_test_roms.py").read_text(encoding="utf-8")
+        gen_tmp = tmp / "gen_test_roms.py"
+        gen_tmp.write_text(gen_src, encoding="utf-8")
+        subprocess.run([sys.executable, str(gen_tmp)], check=True, cwd=str(tmp))
+
+        basic_rom = tmp / "basic_test.rom"
+        keypad_rom = tmp / "keypad_test.rom"
+        test_8xp = tmp / "test_prog.8xp"
+        out_pbm = tmp / "out_screen.pbm"
+        out_png = tmp / "out_screen.png"
+
+        print("[2/8] Testing --list-keys and --help...")
+        help_res = run_emu(emu, ["--help"])
+        assert "ti84emu" in help_res.stdout, f"unexpected --help output: {help_res.stdout!r}"
+        keys_res = run_emu(emu, ["--list-keys", "--json"])
+        keys_data = json.loads(keys_res.stdout)
+        names = {k["name"] for k in keys_data["keys"]}
+        for req in ("UP", "DOWN", "LEFT", "RIGHT", "ENTER", "2ND", "CLEAR", "ON"):
+            assert req in names, f"missing key {req}"
+        print(f"  OK: {len(names)} hardware keys listed")
+
+        print("[3/8] Testing CPU execution, breakpoint halt, regs, textShadow ($8508), PBM/PNG capture...")
+        run_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(basic_rom),
+                "--break", "0080",
+                "--run-cycles", "50000",
+                "--regs",
+                "--screen-text",
+                "--screen-pbm", str(out_pbm),
+                "--screen-png", str(out_png),
+                "--mem", "C100:10",
+                "--json",
+            ],
+        )
+        doc = json.loads(run_res.stdout)
+        assert doc["ok"] is True
+        res = {r["type"]: r for r in doc["results"] if "type" in r}
+        run = res["run"]
+        assert run["stop"] == "breakpoint", f"expected breakpoint stop, got {run}"
+        assert run["PC"] == "0080", f"expected PC=0080, got {run}"
+
+        regs = res["regs"]
+        assert regs["BC"] == "1234", regs
+        assert regs["DE"] == "5678", regs
+        assert regs["HL"] == "9ABC", regs
+        assert regs["IX"] == "BEEF", regs
+        assert regs["IY"] == "CAFE", regs
+        assert regs["AF"][:2] == "42", regs
+
+        scr = res["screen_text"]
+        assert scr["addr"] == "8508", scr
+        assert scr["rows"][0].startswith("HELLO TI-84+!"), scr["rows"]
+        assert scr["rows"][1].startswith("ROW 2 OK"), scr["rows"]
+
+        mem = res["mem"]
+        assert "RAM_MARK_42" in mem["ascii"], mem
+        print("  OK: breakpoint @ 0080, regs exact, textShadow $8508 rows verified, RAM dump verified")
+
+        print("[4/8] Verifying 96x64 PBM and PNG headers, pixel values, and polarity...")
+        pbm = out_pbm.read_bytes()
+        header_end = pbm.find(b"\n", pbm.find(b"\n") + 1) + 1
+        header = pbm[:header_end].decode("ascii")
+        assert header == "P4\n96 64\n", f"bad PBM header: {header!r}"
+        pbm_pixels = pbm[header_end:]
+        assert len(pbm_pixels) == (96 // 8) * 64, f"bad PBM size: {len(pbm_pixels)}"
+        assert any(b != 0 for b in pbm_pixels), "PBM image is completely blank!"
+
+        png = out_png.read_bytes()
+        w, h, bit_depth, color_type, png_pixels = decode_grayscale_png(png)
+        assert (w, h, bit_depth, color_type) == (96, 64, 8, 0), f"bad PNG IHDR: {(w, h, bit_depth, color_type)}"
+        # Verify exact visual polarity match against PBM (set bit -> black 0, clear bit -> white 255).
+        for y in range(64):
+            for x in range(96):
+                pbm_set = (pbm_pixels[y * 12 + (x >> 3)] & (0x80 >> (x & 7))) != 0
+                expected_gray = 0 if pbm_set else 255
+                actual_gray = png_pixels[y * 96 + x]
+                assert actual_gray == expected_gray, (
+                    f"PNG/PBM polarity mismatch at ({x},{y}): got {actual_gray}, expected {expected_gray}"
+                )
+        black_count = sum(1 for p in png_pixels if p == 0)
+        white_count = sum(1 for p in png_pixels if p == 255)
+        assert black_count > 0 and white_count > 0, (
+            f"PNG lacks contrast: black={black_count}, white={white_count}"
+        )
+        print(
+            f"  OK: PBM P4 96x64 ({len(pbm_pixels)}B) & PNG 96x64 8-bit gray ({len(png)}B, "
+            f"black={black_count}, white={white_count}, exact PBM match)"
+        )
+
+        print("[5/8] Testing Flash & RAM byte/ASCII search...")
+        search_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(basic_rom),
+                "--run-cycles", "50000",
+                "--search", "FLASH_MARK_P2",
+                "--search-hex", "DEADBEEF",
+                "--search", "RAM_MARK_42",
+                "--json",
+            ],
+        )
+        s_doc = json.loads(search_res.stdout)
+        searches = [r for r in s_doc["results"] if r["type"] == "search"]
+        assert len(searches) == 3
+
+        s_flash = searches[0]
+        assert any(
+            m["kind"] == "flash" and m["page"] == "02" and m["offset"] == "0100"
+            for m in s_flash["matches"]
+        ), s_flash
+
+        s_hex = searches[1]
+        assert any(
+            m["kind"] == "flash" and m["page"] == "03" and m["offset"] == "0200"
+            for m in s_hex["matches"]
+        ), s_hex
+
+        s_ram = searches[2]
+        assert any(
+            m["kind"] == "ram" and m["offset"] == "0100"
+            for m in s_ram["matches"]
+        ), s_ram
+        print("  OK: Flash page 02/03 ASCII & hex search + RAM marker search verified")
+
+        print("[6/8] Testing hardware keypad port $01 (single press, release, simultaneous chord)...")
+        kp_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(keypad_rom),
+                "--run-cycles", "10000",
+                "--screen-text",
+                "--key-down", "UP",
+                "--run-cycles", "10000",
+                "--screen-text",
+                "--key-down", "2ND",
+                "--run-cycles", "10000",
+                "--screen-text",
+                "--key-up", "UP",
+                "--key-up", "2ND",
+                "--run-cycles", "10000",
+                "--screen-text",
+                "--json",
+            ],
+        )
+        kp_doc = json.loads(kp_res.stdout)
+        screens = [r["rows"][0][:5] for r in kp_doc["results"] if r["type"] == "screen_text"]
+        assert screens == [".....", "U....", "U...2", "....."], f"unexpected key sequence screens: {screens}"
+        print(f"  OK: keypad port $01 sequence verified: {screens}")
+
+        print("[7/8] Testing .8xp loading (pure-C TI-83F parser -> $9D95 userMem)...")
+        ld_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(basic_rom),
+                "--load", str(test_8xp),
+                "--mem", "9D95:5",
+                "--json",
+            ],
+        )
+        ld_doc = json.loads(ld_res.stdout)
+        ld_map = {r["type"]: r for r in ld_doc["results"] if "type" in r}
+        ld = ld_map["load"]
+        assert ld["ok"] is True and ld["is_asm"] is True and ld["load_addr"] == "9D95", ld
+        ld_mem = ld_map["mem"]
+        assert ld_mem["hex"] == "3E99D300C9", f"unexpected userMem payload: {ld_mem}"
+        print("  OK: .8xp AsmPrgm parsed and loaded to $9D95 (3E99D300C9)")
+
+        print("[8/8] Testing malformed files, directories, error handling & valid JSON regressions...")
+
+        def expect_clean_json_error(args: list[str], desc: str) -> None:
+            proc = run_emu(emu, ["--quiet", "--rom", str(basic_rom), *args, "--json"], check=False)
+            assert is_clean_error_rc(proc.returncode), f"{desc}: unexpected/crash rc={proc.returncode}"
+            err_doc = json.loads(proc.stdout)
+            assert err_doc.get("ok") is False, f"{desc}: expected ok=false, got {err_doc}"
+            print(f"  OK: {desc} (rc={proc.returncode}, valid JSON)")
+
+        expect_clean_json_error(["--load", str(tmp / "nonexistent_dir" / "foo.8xp")], "missing .8xp")
+        expect_clean_json_error(["--load", str(tmp / "nonexistent_dir" / "foo.8xk")], "missing .8xk")
+        expect_clean_json_error(["--run-cycles", "100", "--break", "ZZZ"], "invalid --break after --run-cycles")
+        expect_clean_json_error(["--search", ""], "empty --search")
+        expect_clean_json_error(["--run-cycles", "-5"], "negative --run-cycles")
+        expect_clean_json_error(["--mem", "0:20000"], "oversized --mem (>65536)")
+
+        for ext in ("8xp", "8xk"):
+            empty = tmp / f"empty.{ext}"
+            empty.write_bytes(b"")
+            expect_clean_json_error(["--load", str(empty)], f"0-byte .{ext}")
+
+            garbage = tmp / f"garbage.{ext}"
+            garbage.write_bytes(os.urandom(120))
+            expect_clean_json_error(["--load", str(garbage)], f"120-byte garbage .{ext}")
+
+            d = tmp / f"adir.{ext}"
+            d.mkdir()
+            expect_clean_json_error(["--load", str(d)], f"directory .{ext}")
+
+        trunc_8xp = tmp / "trunc.8xp"
+        trunc_8xp.write_bytes(b"**TI83F*\x1a\x0a\x00" + b"X" * 30)
+        expect_clean_json_error(["--load", str(trunc_8xp)], "truncated header .8xp")
+
+        trunc_8xk = tmp / "trunc.8xk"
+        trunc_8xk.write_bytes(b"**TIFL**" + b"X" * 20)
+        expect_clean_json_error(["--load", str(trunc_8xk)], "truncated header .8xk")
+
+    print("ALL 8 TESTS PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

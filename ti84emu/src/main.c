@@ -3,6 +3,12 @@
  * Built on TilEm2 libtilemcore (LGPL-2.1+).
  */
 
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
@@ -10,7 +16,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <strings.h>
+#else
+#ifndef strcasecmp
+#define strcasecmp _stricmp
+#endif
+#ifndef strdup
+#define strdup _strdup
+#endif
+#ifndef strtok_r
+#define strtok_r strtok_s
+#endif
+#endif
 
 #include <tilem.h>
 

@@ -1,10 +1,11 @@
 #include "screen.h"
 
 #include <errno.h>
-#include <png.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "stb_image_write.h"
 
 static char ti84_char_to_ascii(byte c)
 {
@@ -105,12 +106,9 @@ int ti84_write_lcd_pbm(TilemCalc *calc, const char *path)
 int ti84_write_lcd_png(TilemCalc *calc, const char *path)
 {
     TilemLCDBuffer *frm;
-    FILE * volatile fp = NULL;
-    png_structp png_ptr = NULL;
-    png_infop info_ptr = NULL;
-    png_bytep volatile row = NULL;
+    byte *pixels = NULL;
     int w, h, y, x;
-    volatile int rc = -1;
+    int rc = -1;
 
     frm = tilem_lcd_buffer_new();
     if (!frm) {
@@ -120,55 +118,31 @@ int ti84_write_lcd_png(TilemCalc *calc, const char *path)
 
     w = frm->width > 0 ? frm->width : calc->hw.lcdwidth;
     h = frm->height > 0 ? frm->height : calc->hw.lcdheight;
-
-    fp = fopen(path, "wb");
-    if (!fp) {
-        fprintf(stderr, "ti84emu: failed to open PNG output '%s': %s\n", path, strerror(errno));
+    if (w <= 0 || h <= 0) {
         goto cleanup;
     }
 
-    png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-    if (!png_ptr) {
-        goto cleanup;
-    }
-    info_ptr = png_create_info_struct(png_ptr);
-    if (!info_ptr) {
-        goto cleanup;
-    }
-    if (setjmp(png_jmpbuf(png_ptr))) {
-        goto cleanup;
-    }
-
-    png_init_io(png_ptr, fp);
-    png_set_IHDR(png_ptr, info_ptr, (png_uint_32)w, (png_uint_32)h,
-                 8, PNG_COLOR_TYPE_GRAY, PNG_INTERLACE_NONE,
-                 PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
-    png_write_info(png_ptr, info_ptr);
-
-    row = (png_bytep)malloc((size_t)w);
-    if (!row) {
+    pixels = (byte *)malloc((size_t)w * (size_t)h);
+    if (!pixels) {
         goto cleanup;
     }
 
     for (y = 0; y < h; y++) {
         for (x = 0; x < w; x++) {
             byte px = (frm->data) ? frm->data[y * frm->rowstride + x] : 0;
-            row[x] = px ? 0u : 255u; /* black pixel on light LCD background */
+            /* Set pixels render black (0), clear pixels white (255) on light LCD background. */
+            pixels[y * w + x] = px ? 0u : 255u;
         }
-        png_write_row(png_ptr, row);
     }
 
-    png_write_end(png_ptr, NULL);
+    if (!stbi_write_png(path, w, h, 1, pixels, w)) {
+        fprintf(stderr, "ti84emu: failed to write PNG output '%s'\n", path);
+        goto cleanup;
+    }
     rc = 0;
 
 cleanup:
-    free(row);
-    if (png_ptr) {
-        png_destroy_write_struct(&png_ptr, info_ptr ? &info_ptr : NULL);
-    }
-    if (fp && fclose(fp) != 0) {
-        rc = -1;
-    }
+    free(pixels);
     tilem_lcd_buffer_free(frm);
     return rc;
 }

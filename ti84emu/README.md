@@ -1,30 +1,34 @@
-# `ti84emu` — Headless Linux TI-84+ (Z80) Emulator CLI
+# `ti84emu` — Headless Cross-Platform TI-84+ (Z80) Emulator CLI
 
-A thin, headless C CLI wrapper around **TilEm2's `libtilemcore`** (`emu/`, **LGPL-2.1+**) with zero GTK or X11 dependencies. Built so AI agents and CI scripts can load monochrome TI-84+ ROMs and `.8xp`/`.8xk` files, press hardware keys (including held keys and multi-key chords), run to cycle/time/PC breakpoints, capture both **16×8 `textShadow` ASCII (`$8508`)** and **96×64 monochrome LCD images (PBM/PNG)**, inspect Z80 registers and RAM, and search across all Flash ROM and RAM pages.
+A thin, headless C CLI wrapper around **TilEm2's `libtilemcore`** (`third_party/tilem-emu/`, **LGPL-2.1+**) and **`stb_image_write.h`** (public domain) with zero external library dependencies (no `libpng`, GTK, X11, or `libtifiles2`). Built so scripts, developers, and CI pipelines on **Linux, macOS, and Windows** can load monochrome TI-84+ ROMs and `.8xp`/`.8xk` files, press hardware keys (including held keys and multi-key chords), run to cycle/time/PC breakpoints, capture both **16×8 `textShadow` ASCII (`$8508`)** and **96×64 monochrome LCD images (PBM/PNG)**, inspect Z80 registers and RAM, and search across all Flash ROM and RAM pages.
 
 ## Build & Install
 
-### Requirements (Linux)
+### Requirements (Linux, macOS, Windows)
 
-- `gcc`, `make`, `pkg-config`
-- `libpng-dev` (for `--screen-png`)
-- `python3` (for running the synthetic-ROM test suite)
+- `cmake` (3.20+) and `ninja`
+- A C11 compiler (`gcc`, `clang` / Apple Clang, or MSVC)
+- `python3` (for running the synthetic-ROM test suite via CTest)
 
-On Debian/Ubuntu:
-
-```bash
-sudo apt-get install -y build-essential pkg-config libpng-dev python3
-```
-
-No GTK, X11, `libtifiles2`, or display server is required.
+No `libpng`, GTK, X11, `libtifiles2`, or display server is required.
 
 ### Build, Test, Install
 
+From the repository root:
+
 ```bash
-make -C tools/ti84emu          # builds build/libtilemcore.a and build/ti84emu
-make -C tools/ti84emu test     # runs automated synthetic-ROM test suite (8 tests)
-make -C tools/ti84emu install  # installs to $HOME/.local/bin/ti84emu
-make -C tools/ti84emu clean    # removes build/
+cmake --preset default                         # configure with Ninja
+cmake --build --preset default                 # build tilemcore, stb_image_write, and ti84emu
+ctest --preset default --output-on-failure     # run automated synthetic-ROM test suite (8 tests)
+cmake --install build --prefix "$HOME/.local"  # install to $HOME/.local/bin/ti84emu
+```
+
+For an optimized Release build:
+
+```bash
+cmake --preset release
+cmake --build --preset release
+ctest --preset release --output-on-failure
 ```
 
 ## CLI Usage

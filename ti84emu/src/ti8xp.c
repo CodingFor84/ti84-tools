@@ -1,13 +1,19 @@
 #include "ti8xp.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <strings.h>
 #include <unistd.h>
+#else
+#ifndef strcasecmp
+#define strcasecmp _stricmp
+#endif
+#endif
 
 #define TI84_MAX_VAR_FILE_SIZE (4u * 1024u * 1024u) /* 4 MiB hard cap */
 #define TI83F_HEADER_SIZE      55u
@@ -402,11 +408,69 @@ static void copy_fixed_name(char *dst, size_t cap, const byte *src, size_t src_l
     dst[n] = '\0';
 }
 
-/* Open a path safely with O_NONBLOCK (prevents FIFO hangs), verify via fstat()
- * that it is a regular file within TI84_MAX_VAR_FILE_SIZE, and read it into memory. */
+/* Read a regular file safely into memory, enforcing TI84_MAX_VAR_FILE_SIZE.
+ * On POSIX, O_NONBLOCK prevents hanging on FIFOs before fstat() checks S_ISREG().
+ * On Windows, _stat checks _S_IFREG before opening in binary mode. */
 static int read_regular_file(const char *path, byte **out_buf, size_t *out_size,
                              char *err, size_t err_cap)
 {
+#ifdef _WIN32
+    struct _stat st;
+    FILE *fp;
+    size_t fsize;
+    byte *buf;
+    size_t total_read = 0;
+
+    if (_stat(path, &st) != 0) {
+        snprintf(err, err_cap, "cannot stat '%s': %s", path, strerror(errno));
+        return -1;
+    }
+    if ((st.st_mode & _S_IFREG) == 0) {
+        snprintf(err, err_cap, "'%s' is not a regular file", path);
+        return -1;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > TI84_MAX_VAR_FILE_SIZE) {
+        snprintf(err, err_cap, "'%s' exceeds maximum supported file size (%u bytes)",
+                 path, (unsigned)TI84_MAX_VAR_FILE_SIZE);
+        return -1;
+    }
+    fsize = (size_t)st.st_size;
+    fp = fopen(path, "rb");
+    if (!fp) {
+        snprintf(err, err_cap, "cannot open '%s': %s", path, strerror(errno));
+        return -1;
+    }
+    buf = (byte *)malloc(fsize > 0 ? fsize : 1);
+    if (!buf) {
+        snprintf(err, err_cap, "out of memory reading '%s'", path);
+        fclose(fp);
+        return -1;
+    }
+    while (total_read < fsize) {
+        size_t n = fread(buf + total_read, 1, fsize - total_read, fp);
+        if (n == 0) {
+            if (ferror(fp)) {
+                snprintf(err, err_cap, "read error on '%s': %s", path, strerror(errno));
+                free(buf);
+                fclose(fp);
+                return -1;
+            }
+            break;
+        }
+        total_read += n;
+    }
+    fclose(fp);
+
+    if (total_read != fsize) {
+        snprintf(err, err_cap, "short read on '%s'", path);
+        free(buf);
+        return -1;
+    }
+
+    *out_buf = buf;
+    *out_size = fsize;
+    return 0;
+#else
     int fd;
     struct stat st;
     size_t fsize;
@@ -468,6 +532,7 @@ static int read_regular_file(const char *path, byte **out_buf, size_t *out_size,
     *out_buf = buf;
     *out_size = fsize;
     return 0;
+#endif
 }
 
 static int parse_ti83f_8xp(const byte *buf, size_t fsize, Ti84LoadResult *result,
