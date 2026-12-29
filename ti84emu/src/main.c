@@ -155,6 +155,7 @@ typedef enum {
     ACT_KEY_UP,
     ACT_KEYS,
     ACT_SCREEN_TEXT,
+    ACT_SCREEN_OCR,
     ACT_SCREEN_PBM,
     ACT_SCREEN_PNG,
     ACT_REGS,
@@ -206,6 +207,7 @@ static void print_usage(FILE *out)
         "  --keys <seq>            Comma-separated key sequence; use '+' for chords\n"
         "                          (e.g. UP,ENTER or 2ND+UP,CLEAR)\n"
         "  --screen-text           Dump 16x8 ASCII textShadow ($8508-$8587)\n"
+        "  --screen-ocr            Decode 96x64 LCD to 16x8 ASCII grid + highlighted spans\n"
         "  --screen-pbm <path>     Save 96x64 monochrome LCD as PBM (P4)\n"
         "  --screen-png <path>     Save 96x64 monochrome LCD as PNG\n"
         "  --regs                  Dump Z80 registers, flags, and memory bank pages\n"
@@ -555,6 +557,56 @@ static void emit_screen_text(FILE *out, TilemCalc *calc, int json_mode)
     fputs("  +----------------+\n", out);
 }
 
+static int emit_screen_ocr(FILE *out, TilemCalc *calc, int json_mode)
+{
+    Ti84OcrResult res;
+    int r, i;
+
+    if (ti84_ocr_lcd(calc, &res) != 0) {
+        return -1;
+    }
+
+    if (json_mode) {
+        fputs("{\"type\":\"screen_ocr\",\"rows\":[", out);
+        for (r = 0; r < TI84_TEXT_ROWS; r++) {
+            if (r > 0) {
+                fputc(',', out);
+            }
+            json_escape(out, res.rows[r]);
+        }
+        fputs("],\"highlighted\":[", out);
+        for (i = 0; i < res.highlighted_count; i++) {
+            if (i > 0) {
+                fputc(',', out);
+            }
+            fprintf(out, "{\"row\":%d,\"col\":%d,\"text\":",
+                    res.highlighted[i].row, res.highlighted[i].col);
+            json_escape(out, res.highlighted[i].text);
+            fputc('}', out);
+        }
+        fputs("]}", out);
+        return 0;
+    }
+
+    fputs("Screen LCD OCR (96x64 -> 16x8):\n", out);
+    fputs("  +----------------+\n", out);
+    for (r = 0; r < TI84_TEXT_ROWS; r++) {
+        fprintf(out, "  |%s|\n", res.rows[r]);
+    }
+    fputs("  +----------------+\n", out);
+    if (res.highlighted_count == 0) {
+        fputs("Highlighted: (none)\n", out);
+    } else {
+        fputs("Highlighted:\n", out);
+        for (i = 0; i < res.highlighted_count; i++) {
+            fprintf(out, "  row %d col %d: \"%s\"\n",
+                    res.highlighted[i].row, res.highlighted[i].col,
+                    res.highlighted[i].text);
+        }
+    }
+    return 0;
+}
+
 typedef struct {
     uint32_t elapsed_ms;
     uint32_t max_ms;
@@ -846,6 +898,8 @@ int main(int argc, char **argv)
             actions[n_actions++] = (Action){ ACT_KEYS, argv[++i] };
         } else if (strcmp(a, "--screen-text") == 0) {
             actions[n_actions++] = (Action){ ACT_SCREEN_TEXT, NULL };
+        } else if (strcmp(a, "--screen-ocr") == 0) {
+            actions[n_actions++] = (Action){ ACT_SCREEN_OCR, NULL };
         } else if (strcmp(a, "--screen-pbm") == 0 && i + 1 < (size_t)argc) {
             actions[n_actions++] = (Action){ ACT_SCREEN_PBM, argv[++i] };
         } else if (strcmp(a, "--screen-png") == 0 && i + 1 < (size_t)argc) {
@@ -1263,6 +1317,19 @@ int main(int argc, char **argv)
             case ACT_SCREEN_TEXT:
                 JSON_SEP();
                 emit_screen_text(stdout, calc, json_mode);
+                break;
+            case ACT_SCREEN_OCR:
+                if (json_mode) {
+                    JSON_SEP();
+                }
+                if (emit_screen_ocr(stdout, calc, json_mode) != 0) {
+                    if (!json_mode) {
+                        fprintf(stderr, "ti84emu: failed to OCR LCD framebuffer\n");
+                    } else {
+                        fputs("{\"type\":\"screen_ocr\",\"ok\":false,\"error\":\"failed to OCR LCD framebuffer\"}", stdout);
+                    }
+                    exit_code = 1;
+                }
                 break;
             case ACT_SCREEN_PBM:
                 if (ti84_write_lcd_pbm(calc, act.arg) != 0) {

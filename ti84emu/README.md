@@ -19,7 +19,7 @@ From the repository root:
 ```bash
 cmake --preset default                         # configure with Ninja
 cmake --build --preset default                 # build tilemcore, stb_image_write, and ti84emu
-ctest --preset default --output-on-failure     # run automated synthetic-ROM test suite (11 tests)
+ctest --preset default --output-on-failure     # run automated synthetic-ROM test suite (12 tests)
 cmake --install build --prefix "$HOME/.local"  # install to $HOME/.local/bin/ti84emu
 ```
 
@@ -72,6 +72,7 @@ Actions are **repeatable** and execute in **exact CLI order**, so scripts and de
 | `--key-up <name>` | Release a hardware key. |
 | `--keys <seq>` | Comma-separated key sequence; join with `+` for simultaneous chords (e.g. `UP,ENTER` or `2ND+UP,CLEAR`). |
 | `--screen-text` | Dump 16×8 ASCII grid from `textShadow` at `$8508`–`$8587` (**not** `$86E8`). |
+| `--screen-ocr` | Decode the 96×64 monochrome LCD framebuffer into a fixed 16×8 ASCII grid using a clean-room 5×7 font (normal and inverted video) and list contiguous highlighted spans. |
 | `--screen-pbm <path>` | Capture 96×64 monochrome LCD framebuffer as binary PBM (`P4`). |
 | `--screen-png <path>` | Capture 96×64 monochrome LCD framebuffer as 8-bit grayscale PNG. |
 | `--regs` | Dump Z80 registers (`AF`, `BC`, `DE`, `HL`, `IX`, `IY`, `SP`, `PC`, shadow regs, `I`, `R`, `IFF1/2`, `IM`, flags) and bank page map. |

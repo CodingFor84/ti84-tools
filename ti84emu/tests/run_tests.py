@@ -132,6 +132,7 @@ def main() -> int:
         basic_rom = tmp / "basic_test.rom"
         keypad_rom = tmp / "keypad_test.rom"
         halted_rom = tmp / "halted_test.rom"
+        ocr_rom = tmp / "ocr_test.rom"
         test_8xp = tmp / "test_prog.8xp"
         out_pbm = tmp / "out_screen.pbm"
         out_png = tmp / "out_screen.png"
@@ -459,7 +460,54 @@ def main() -> int:
         assert r_mems[1]["hex"] == "3E99D300C9", r_mems[1]
         print("  OK: --save-state / --sav preserved BC=3344, A=5A, HALT=1, $C200=5A, $9D95=3E99D300C9")
 
-    print("ALL 11 TESTS PASSED!")
+        print("[12/12] Testing --screen-ocr (6x8 fixed grid, inverted highlights, solid cursor, space bridging)...")
+        ocr_json_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(ocr_rom),
+                "--run-cycles", "500000",
+                "--screen-ocr",
+                "--json",
+            ],
+        )
+        ocr_doc = json.loads(ocr_json_res.stdout)
+        assert ocr_doc["ok"] is True
+        ocr = {r["type"]: r for r in ocr_doc["results"]}["screen_ocr"]
+        assert len(ocr["rows"]) == 8 and all(len(r) == 16 for r in ocr["rows"]), ocr["rows"]
+        assert ocr["rows"][0] == "AB CD           ", repr(ocr["rows"][0])
+        assert ocr["rows"][1] == "1:              ", repr(ocr["rows"][1])
+        assert ocr["rows"][2] == "A B             ", repr(ocr["rows"][2])
+        assert ocr["highlighted"] == [
+            {"row": 0, "col": 3, "text": "CD"},
+            {"row": 1, "col": 0, "text": "1:"},
+            {"row": 2, "col": 0, "text": "A B"},
+        ], ocr["highlighted"]
+
+        ocr_txt_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(ocr_rom),
+                "--run-cycles", "500000",
+                "--screen-ocr",
+            ],
+        )
+        for expected in (
+            "Screen LCD OCR (96x64 -> 16x8):",
+            "  +----------------+",
+            "  |AB CD           |",
+            "  |1:              |",
+            "  |A B             |",
+            "Highlighted:",
+            '  row 0 col 3: "CD"',
+            '  row 1 col 0: "1:"',
+            '  row 2 col 0: "A B"',
+        ):
+            assert expected in ocr_txt_res.stdout, f"missing {expected!r} in:\n{ocr_txt_res.stdout}"
+        print("  OK: --screen-ocr text and JSON verified (normal, inverted, left-pad bar, solid cursor, bridged title)")
+
+    print("ALL 12 TESTS PASSED!")
     return 0
 
 

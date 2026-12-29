@@ -22,4 +22,25 @@ int ti84_write_lcd_pbm(TilemCalc *calc, const char *path);
  * Returns 0 on success, -1 on error. */
 int ti84_write_lcd_png(TilemCalc *calc, const char *path);
 
+#define TI84_OCR_MAX_SPANS (TI84_TEXT_ROWS * TI84_TEXT_COLS)
+
+typedef struct {
+    int row;
+    int col;
+    char text[TI84_TEXT_COLS + 1];
+} Ti84OcrSpan;
+
+typedef struct {
+    char rows[TI84_TEXT_ROWS][TI84_TEXT_COLS + 1];
+    unsigned char inverted[TI84_TEXT_ROWS][TI84_TEXT_COLS];
+    Ti84OcrSpan highlighted[TI84_OCR_MAX_SPANS];
+    int highlighted_count;
+} Ti84OcrResult;
+
+/* Decode the current 96x64 monochrome LCD framebuffer into a fixed 16x8 ASCII grid
+ * using a clean-room 5x7 bitmap font (matching normal and inverted video) and collect
+ * contiguous highlighted (inverted-video) spans.
+ * Returns 0 on success, -1 on error. */
+int ti84_ocr_lcd(TilemCalc *calc, Ti84OcrResult *out);
+
 #endif /* _TI84EMU_SCREEN_H */

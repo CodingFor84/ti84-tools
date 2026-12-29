@@ -140,6 +140,7 @@ ti84emu --rom <path> [global options] [ordered actions...]
 | `--save-state <path>` / `--sav <path>` | Save or load a TilEm `.sav` state snapshot (RAM, LCD, CPU, hardware) |
 | `--key <name>` / `--keys <seq>` | Tap a key or run a sequence with `+` chords (e.g., `2ND+UP,CLEAR`) |
 | `--screen-text` | Print the 16×8 ASCII `textShadow` grid (`$8508`–`$8587`) |
+| `--screen-ocr` | Decode the 96×64 LCD into a 16×8 ASCII grid and list highlighted (inverted-video) spans |
 | `--screen-pbm` / `--screen-png <path>` | Save the 96×64 monochrome LCD as binary PBM (`P4`) or PNG |
 | `--regs` | Print Z80 registers, flags, and active Flash/RAM page mapping |
 | `--mem <addr>:<len>` | Hex + ASCII dump of Z80 logical address space |

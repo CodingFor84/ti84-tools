@@ -328,11 +328,121 @@ def build_halted_test_rom(out_path: Path) -> None:
     out_path.write_bytes(rom)
 
 
+def build_ocr_test_rom(out_path: Path) -> None:
+    """Synthetic ROM drawing normal & inverted 5x7 glyphs plus a solid cursor block
+    directly to the 96x64 LCD framebuffer via ports $10/$11, then halting."""
+    # Clean-room 5x7 bitmaps matching ti84emu/src/screen.c
+    glyphs = {
+        "A": [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        "B": [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        "C": [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        "D": [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+        "1": [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        ":": [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+    }
+    fb = [[0] * 12 for _ in range(64)]
+
+    def set_px(x: int, y: int, val: int) -> None:
+        if 0 <= x < 96 and 0 <= y < 64 and val:
+            fb[y][x >> 3] |= 0x80 >> (x & 7)
+
+    def draw_cell(row: int, col: int, ch: str, inverted: bool = False) -> None:
+        pat = glyphs.get(ch, [0] * 7)
+        x0, y0 = col * 6, row * 8
+        for dy in range(8):
+            for dx in range(6):
+                if dy < 7 and dx < 5:
+                    on = (pat[dy] >> (4 - dx)) & 1
+                    set_px(x0 + dx, y0 + dy, 0 if (inverted and on) else (1 if (inverted or on) else 0))
+                elif inverted:
+                    set_px(x0 + dx, y0 + dy, 1)
+
+    # Row 0: normal "AB", 1px left padding bar on col 2 (x=17), inverted "CD" at col 3..4
+    draw_cell(0, 0, "A", False)
+    draw_cell(0, 1, "B", False)
+    for dy in range(8):
+        set_px(2 * 6 + 5, dy, 1)
+    draw_cell(0, 3, "C", True)
+    draw_cell(0, 4, "D", True)
+
+    # Row 1: inverted "1:" at col 0..1, standalone solid black cursor at col 5 (must NOT highlight)
+    draw_cell(1, 0, "1", True)
+    draw_cell(1, 1, ":", True)
+    for dy in range(8):
+        for dx in range(6):
+            set_px(5 * 6 + dx, 8 + dy, 1)
+
+    # Row 2: inverted "A B" (tests solid-black space bridging inside a highlighted title bar)
+    draw_cell(2, 0, "A", True)
+    draw_cell(2, 1, " ", True)
+    draw_cell(2, 2, "B", True)
+
+    # Pack column-major (12 cols x 64 rows = 768 bytes) for LCD X-increment mode
+    lcd_bytes = bytearray()
+    for col_byte in range(12):
+        for y in range(64):
+            lcd_bytes.append(fb[y][col_byte])
+
+    rom = bytearray([0x00] * ROM_SIZE)
+    write_boot_trampoline(rom)
+
+    e = Z80Emitter(0x0000)
+    e.di()
+    emit_ram_map(e)
+    e.ld_sp_nn(0xC000)
+
+    # LCD ON, 8-bit mode, X-increment, contrast (wait briefly between commands)
+    def emit_lcd_delay() -> None:
+        e.emit(0x16, 0x18)  # LD D, 24 (~380 T-states)
+        lbl = f"d_{len(e.buf)}"
+        e.label(lbl)
+        e.emit(0x15)        # DEC D
+        e.jr_nz(lbl)
+
+    for cmd in (0x03, 0x01, 0x05, 0xD8):
+        e.ld_a_n(cmd)
+        e.out_n_a(0x10)
+        emit_lcd_delay()
+
+    # Loop over 12 columns (0x20..0x2B), writing 64 bytes each
+    e.ld_hl_label("lcd_data")
+    e.emit(0x0E, 0x0C)  # LD C, 12
+    e.label("col_loop")
+    e.ld_a_n(0x80)      # row 0
+    e.out_n_a(0x10)
+    emit_lcd_delay()
+    e.emit(0x3E, 0x2C)  # LD A, 0x2C
+    e.emit(0x91)        # SUB C  -> 0x20..0x2B
+    e.out_n_a(0x10)
+    emit_lcd_delay()
+    e.ld_b_n(64)
+    e.label("row_loop")
+    e.emit(0x7E)        # LD A, (HL)
+    e.out_n_a(0x11)
+    emit_lcd_delay()
+    e.emit(0x23)        # INC HL
+    e.djnz("row_loop")
+    e.emit(0x0D)        # DEC C
+    e.jr_nz("col_loop")
+
+    e.label("halt_loop")
+    e.emit(0x00)        # NOP (keep CPU unhalted like basic_test.rom so LCD stays active)
+    e.jr("halt_loop")
+
+    e.label("lcd_data")
+    e.emit_bytes(bytes(lcd_bytes))
+
+    code = e.finish()
+    rom[0:len(code)] = code
+    out_path.write_bytes(rom)
+
+
 def main() -> None:
     here = Path(__file__).resolve().parent
     build_basic_test_rom(here / "basic_test.rom")
     build_keypad_test_rom(here / "keypad_test.rom")
     build_halted_test_rom(here / "halted_test.rom")
+    build_ocr_test_rom(here / "ocr_test.rom")
     build_test_8xp(here / "test_prog.8xp")
     print(f"Generated synthetic test ROMs and test_prog.8xp in {here}")
 
