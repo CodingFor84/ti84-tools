@@ -37,7 +37,7 @@ ctest --preset release --output-on-failure
 ti84emu --rom <path> [global options] [ordered actions...]
 ```
 
-Actions are **repeatable** and execute in **exact CLI order**, so an agent can boot, press a key, run, capture, press another key, and capture again in a single invocation.
+Actions are **repeatable** and execute in **exact CLI order**, so scripts and developers can boot, press a key, run, capture, press another key, and capture again in a single invocation.
 
 ### Global Options
 
@@ -110,7 +110,7 @@ ti84emu --quiet --rom ti84p.rom \
 
 ## Implementation Notes
 
-- **Endianness trap (`WORDS_BIGENDIAN`):** TilEm2's `emu/tilem.h` checks `#ifdef WORDS_BIGENDIAN` (not `#if WORDS_BIGENDIAN`). `src/config.h` explicitly uses `#undef WORDS_BIGENDIAN` for little-endian Linux (`x86_64` / `arm64`).
+- **Endianness trap (`WORDS_BIGENDIAN`):** TilEm2's `emu/tilem.h` checks `#ifdef WORDS_BIGENDIAN` (not `#if WORDS_BIGENDIAN`). `src/config.h` explicitly uses `#undef WORDS_BIGENDIAN` for little-endian hosts (Linux, macOS, Windows).
 - **`textShadow` address:** On the TI-83+ / TI-84+, `textShadow` is at **`$8508`–`$8587`** (128 bytes = 16×8 characters), not `$86E8`.
 - **Two `.8xp` load modes:**
   - `--load-mode ram` (default) strips the `BB 6D` (`AsmPrgm`) token and writes the payload directly to `$9D95` (`userMem`) for fast headless unit tests without requiring a full TI-OS link receive loop.
@@ -126,7 +126,7 @@ ti84emu --quiet --rom ti84p.rom \
 
 If future requirements outgrow this wrapper or require alternative ROM/boot strategies, check these references first:
 
-- **BootFree** — Open-source replacement boot code used to combine an official TI `.8xu` OS upgrade into a bootable TI-84+ `.rom` image (note minor differences from retail boot page `0x3F` bcalls and USB boot routines on page `0x2F`).
-- **WabbitEmu (`sputt/wabbitemu`, MIT)** — https://github.com/sputt/wabbitemu — Strong fallback C core with built-in BootFree support (Linux/libretro feasibility proven by `nbarkhina/numero`).
-- **N84 (`FerdinandoPH/n84`, GPL-3.0)** — https://github.com/FerdinandoPH/n84 — Minimal headless runner (`n84-host`) useful as a simple cross-check prototype.
-- **`siraben/ti84p-re`** — https://github.com/siraben/ti84p-re — Reference workflow running TI-84+ OS v2.55MP under headless TilEm for dynamic tracing and reverse engineering.
+- **BootFree:** Open-source replacement boot code used to combine an official TI `.8xu` OS upgrade into a bootable TI-84+ `.rom` image (note minor differences from retail boot page `0x3F` bcalls and USB boot routines on page `0x2F`).
+- **WabbitEmu (`sputt/wabbitemu`, MIT):** [github.com/sputt/wabbitemu](https://github.com/sputt/wabbitemu). Strong fallback C core with built-in BootFree support (Linux/libretro feasibility proven by `nbarkhina/numero`).
+- **N84 (`FerdinandoPH/n84`, GPL-3.0):** [github.com/FerdinandoPH/n84](https://github.com/FerdinandoPH/n84). Minimal headless runner (`n84-host`) useful as a simple cross-check prototype.
+- **`siraben/ti84p-re`:** [github.com/siraben/ti84p-re](https://github.com/siraben/ti84p-re). Reference workflow running TI-84+ OS v2.55MP under headless TilEm for dynamic tracing and reverse engineering.

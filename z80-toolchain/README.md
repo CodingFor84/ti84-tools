@@ -1,15 +1,17 @@
-# Linux Z80 Assembly Toolchain (Monochrome TI-84+)
+# Z80 Assembly Toolchain (Monochrome TI-84+)
 
-This directory holds a minimal, reproducible smoke test for assembling monochrome TI-84+ / TI-83+ Z80 programs (`.8xp`) on Ubuntu Linux x64 using **`spasm-ng`** and signing Flash apps (`.8xk`) with **`rabbitsign`**.
+This directory holds examples, `ti83plus.inc`, and smoke tests for assembling monochrome TI-84+ / TI-83+ Z80 programs (`.8xp`) with **`spasm-ng`** and signing Flash apps (`.8xk`) with **`rabbitsign`**.
 
 ## What gets installed
 
-- **`spasm`** (`$HOME/.local/bin/spasm`) — built from [alberthdev/spasm-ng](https://github.com/alberthdev/spasm-ng) with `NO_APPSIGN=1` (no OpenSSL/GMP build deps needed).
-- **`rabbitsign`** (system package) — signs `.8xk` Flash apps using the built-in `0104` freeware key.
+- **`spasm`** (`$HOME/.local/bin/spasm`): built from [alberthdev/spasm-ng](https://github.com/alberthdev/spasm-ng) with `NO_APPSIGN=1` (no OpenSSL/GMP build deps needed).
+- **`rabbitsign`**: signs `.8xk` Flash apps using the built-in `0104` freeware key.
 
-## Fresh-VM install steps
+## Install steps
 
 ### 1. Install `rabbitsign` and build tools
+
+On Debian or Ubuntu Linux:
 
 ```bash
 sudo apt-get update
@@ -17,18 +19,22 @@ sudo apt-get install -y build-essential rabbitsign
 rabbitsign --version
 ```
 
+On macOS or Windows, install a C/C++ toolchain (`xcode-select --install` on macOS, or MSVC/MSYS2 on Windows) and build or install `rabbitsign` from your package manager or source.
+
 ### 2. Build and install `spasm-ng`
 
-Clone into `$HOME/work/` (not `/tmp`, which may be mounted `noexec`):
+Clone into a writable local directory and build with `NO_APPSIGN=1`:
 
 ```bash
-git clone --depth 1 https://github.com/alberthdev/spasm-ng.git "$HOME/work/build-spasm-ng"
-cd "$HOME/work/build-spasm-ng"
+git clone --depth 1 https://github.com/alberthdev/spasm-ng.git build-spasm-ng
+cd build-spasm-ng
 make NO_APPSIGN=1 -j"$(nproc)"
 mkdir -p "$HOME/.local/bin"
 cp spasm "$HOME/.local/bin/spasm"
 chmod +x "$HOME/.local/bin/spasm"
 ```
+
+*(On macOS, replace `$(nproc)` with `$(sysctl -n hw.ncpu)`.)*
 
 Ensure `$HOME/.local/bin` is on your `PATH`:
 
@@ -44,7 +50,6 @@ spasm -H
 From the repository root:
 
 ```bash
-export PATH="$HOME/.local/node22/bin:$HOME/.local/bin:$PATH"
 bash z80-toolchain/smoke-test.sh
 ```
 
@@ -55,13 +60,13 @@ The script:
 
 ## Using `ti83plus.inc`
 
-`z80-toolchain/inc/ti83plus.inc` is included in this repository with the original Texas Instruments copyright notice intact so contributors can assemble directly with `-I`:
+`z80-toolchain/inc/ti83plus.inc` is included in this repository with the original Texas Instruments copyright notice intact so you can assemble directly with `-I`:
 
 ```bash
 spasm -I z80-toolchain/inc myprog.asm myprog.8xp
 ```
 
-Minimal standalone smoke tests (like `examples/hello.asm`) also work with inline numeric equates alone.
+Minimal standalone examples (like `examples/hello.asm`) also work with inline numeric equates alone.
 
 ## Signing a Flash app (`.8xk`)
 
@@ -74,6 +79,9 @@ rabbitsign -c myapp.8xk   # verify an existing signature (exit 0 = valid)
 
 ## Files
 
-- `examples/hello.asm` — minimal clean-room TI-84+ homescreen Hello World source.
-- `smoke-test.sh` — end-to-end assemble + `.8xp` format/checksum validator.
-- `README.md` — this guide.
+- `examples/hello.asm`: minimal clean-room TI-84+ homescreen Hello World source.
+- `examples/counter.asm`: interactive key-driven counter example.
+- `inc/ti83plus.inc`: Texas Instruments TI-83+/84+ OS equates header.
+- `smoke-test.sh`: end-to-end assemble + `.8xp` format/checksum validator.
+- `verify-milestone-1.sh`: end-to-end counter example verification script.
+- `README.md`: this guide.
