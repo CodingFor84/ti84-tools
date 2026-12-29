@@ -23,23 +23,25 @@ int ti84_write_lcd_pbm(TilemCalc *calc, const char *path);
 int ti84_write_lcd_png(TilemCalc *calc, const char *path);
 
 #define TI84_OCR_MAX_SPANS (TI84_TEXT_ROWS * TI84_TEXT_COLS)
+/* Up to 4 UTF-8 bytes per cell + NUL terminator (each cell is 1 display column). */
+#define TI84_OCR_ROW_BYTES (TI84_TEXT_COLS * 4 + 1)
 
 typedef struct {
     int row;
     int col;
-    char text[TI84_TEXT_COLS + 1];
+    char text[TI84_OCR_ROW_BYTES];
 } Ti84OcrSpan;
 
 typedef struct {
-    char rows[TI84_TEXT_ROWS][TI84_TEXT_COLS + 1];
+    char rows[TI84_TEXT_ROWS][TI84_OCR_ROW_BYTES];
     unsigned char inverted[TI84_TEXT_ROWS][TI84_TEXT_COLS];
     Ti84OcrSpan highlighted[TI84_OCR_MAX_SPANS];
     int highlighted_count;
 } Ti84OcrResult;
 
-/* Decode the current 96x64 monochrome LCD framebuffer into a fixed 16x8 ASCII grid
- * using a clean-room 5x7 bitmap font (matching normal and inverted video) and collect
- * contiguous highlighted (inverted-video) spans.
+/* Decode the current 96x64 monochrome LCD framebuffer into a fixed 16x8 UTF-8 grid
+ * (1 display column per cell, strict exact 5x7 matching for normal and inverted video)
+ * and collect contiguous highlighted (inverted-video) spans.
  * Returns 0 on success, -1 on error. */
 int ti84_ocr_lcd(TilemCalc *calc, Ti84OcrResult *out);
 

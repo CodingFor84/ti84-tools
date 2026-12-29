@@ -72,7 +72,7 @@ Actions are **repeatable** and execute in **exact CLI order**, so scripts and de
 | `--key-up <name>` | Release a hardware key. |
 | `--keys <seq>` | Comma-separated key sequence; join with `+` for simultaneous chords (e.g. `UP,ENTER` or `2ND+UP,CLEAR`). |
 | `--screen-text` | Dump 16×8 ASCII grid from `textShadow` at `$8508`–`$8587` (**not** `$86E8`). |
-| `--screen-ocr` | Decode the 96×64 monochrome LCD framebuffer into a fixed 16×8 ASCII grid using strict exact 5×7 matching (normal/inverted video and `±1px` shift support for right-aligned OS text; unrecognized or small-font cells output `?`) and list contiguous highlighted spans. |
+| `--screen-ocr` | Decode the 96×64 monochrome LCD framebuffer into a fixed 16×8 UTF-8 grid (1 display column per cell) using strict exact 5×7 matching across ASCII and TI-84+ math/keyboard/catalog symbols (`²`, `³`, `⁻`, `√`, `π`, `→`, `≤`, `≥`, `≠`, `°`, `θ`, `Σ`, `σ`, `χ`, `Δ`, subscripts `₁`–`₇`, etc., with normal/inverted video and `±1px` shift support for right-aligned OS text; unrecognized or small-font cells output `?`) and list contiguous highlighted spans. |
 | `--screen-pbm <path>` | Capture 96×64 monochrome LCD framebuffer as binary PBM (`P4`). |
 | `--screen-png <path>` | Capture 96×64 monochrome LCD framebuffer as 8-bit grayscale PNG. |
 | `--regs` | Dump Z80 registers (`AF`, `BC`, `DE`, `HL`, `IX`, `IY`, `SP`, `PC`, shadow regs, `I`, `R`, `IFF1/2`, `IM`, flags) and bank page map. |
