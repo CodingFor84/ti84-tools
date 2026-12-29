@@ -103,6 +103,46 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ## Prebuilt Binaries (`ti84emu`)
+
+            No external libraries are required. You only need to supply your own monochrome TI-84+ / TI-83+ `.rom` image (none are included).
+
+            ### macOS (Apple Silicon & Intel)
+
+            ```bash
+            tar -xzf ti84emu-macos-universal.tar.gz
+            chmod +x ti84emu
+            # If macOS blocks the unsigned binary on first run:
+            xattr -d com.apple.quarantine ti84emu
+            ./ti84emu --version
+            ```
+
+            ### Windows (x64, PowerShell)
+
+            ```powershell
+            Expand-Archive ti84emu-windows-x64.zip -DestinationPath .
+            .\ti84emu.exe --version
+            ```
+
+            ### Linux (x64)
+
+            ```bash
+            tar -xzf ti84emu-linux-x64.tar.gz
+            chmod +x ti84emu
+            ./ti84emu --version
+            ```
+
+            ### Quick Run
+
+            ```bash
+            # Boot a ROM, navigate MATH -> NUM, and print the 16x8 LCD screen + highlighted item
+            ti84emu --quiet --rom ti84plus.rom --auto-wait --wait-idle \
+              --key ON --key CLEAR --keys MATH,RIGHT --screen-ocr
+            ```
+
+            For Z80 assembly setup (`spasm-ng` and `rabbitsign`), see [`z80-toolchain/README.md`](https://github.com/CodingFor84/ti84-tools/blob/main/z80-toolchain/README.md).
+            Verify downloads against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt` on Linux/macOS or `Get-FileHash` on Windows).
           files: |
             release-assets/ti84emu-*.tar.gz
             release-assets/ti84emu-*.zip
