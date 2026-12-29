@@ -19,7 +19,7 @@ From the repository root:
 ```bash
 cmake --preset default                         # configure with Ninja
 cmake --build --preset default                 # build tilemcore, stb_image_write, and ti84emu
-ctest --preset default --output-on-failure     # run automated synthetic-ROM test suite (8 tests)
+ctest --preset default --output-on-failure     # run automated synthetic-ROM test suite (11 tests)
 cmake --install build --prefix "$HOME/.local"  # install to $HOME/.local/bin/ti84emu
 ```
 
@@ -48,6 +48,7 @@ Actions are **repeatable** and execute in **exact CLI order**, so scripts and de
 | `--model <id\|name>` | Calculator model: `ti84p` (default, `'4'`), `ti84pse` (`'z'`), `ti83p` (`'p'`), `ti83pse` (`'s'`), `ti83` (`'3'`). |
 | `--load-mode <ram\|link>` | `.8xp` loading mode: `ram` (default; injects `AsmPrgm` payload to `$9D95` `userMem` for headless testing) or `link` (queues raw bytes on virtual GrayLink port). |
 | `--hold-ms <ms>` | Default duration for `--key` / `--keys` taps (default: `50`). |
+| `--auto-wait` | Automatically run `--wait-idle` (up to `5000` ms) after each `--key` tap and after each step in `--keys`. |
 | `--json` | Emit structured JSON output (`{"model":...,"rom":...,"results":[...],"ok":true}`). |
 | `--quiet` | Suppress `libtilemcore` warning messages on `stderr`. |
 | `--list-keys` | List all 50 supported TI-84+ hardware key names and exit. |
@@ -60,10 +61,12 @@ Actions are **repeatable** and execute in **exact CLI order**, so scripts and de
 | :--- | :--- |
 | `--load <file.8xp\|.8xk>` | Parse via bounds-checked pure-C TI-83F (`.8xp`) / TIFL (`.8xk`) parsers and load via `--load-mode`. |
 | `--reset` | Reset CPU and calculator hardware. |
+| `--save-state <path>` | Save a TilEm `.sav` state file (RAM, LCD, CPU, and hardware state) for fast resume with `--sav`. |
 | `--break <addr>` | Add a PC execution breakpoint (hex, e.g. `0080`, `$4000`, `0x9D95`). |
 | `--clear-breaks` | Remove all active breakpoints. |
 | `--run-cycles <N>` | Execute up to `N` Z80 clock cycles (stops early on breakpoint/exception). |
 | `--run-ms <ms>` | Execute up to `<ms>` milliseconds (stops early on breakpoint/exception). |
+| `--wait-idle [max-ms]` | Step in 20 ms slices until the CPU is halted with an unchanged 96×64 LCD for 3 consecutive slices (60 ms), hits a breakpoint/invalid/undocumented instruction, or reaches `max-ms` (default: `5000`). |
 | `--key <name>` | Tap a hardware key (press → hold `--hold-ms` → release). |
 | `--key-down <name>` | Press and hold a hardware key (port `$01` matrix / `ON` line). |
 | `--key-up <name>` | Release a hardware key. |

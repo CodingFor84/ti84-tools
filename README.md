@@ -135,6 +135,9 @@ ti84emu --rom <path> [global options] [ordered actions...]
 | `--load <file.8xp\|.8xk>` | Load a program or Flash app (`--load-mode ram` default or `link`) |
 | `--break <addr>` | Add a PC execution breakpoint in hex (e.g., `0080`, `$4000`, `0x9D95`) |
 | `--run-cycles <N>` / `--run-ms <ms>` | Execute up to `N` cycles or `<ms>` ms (stops early on breakpoint) |
+| `--wait-idle [max-ms]` | Step in 20 ms slices until halted & LCD unchanged for 60 ms, breakpoint, or timeout (default: `5000`) |
+| `--auto-wait` | Automatically run `--wait-idle` after every `--key` / `--keys` step |
+| `--save-state <path>` / `--sav <path>` | Save or load a TilEm `.sav` state snapshot (RAM, LCD, CPU, hardware) |
 | `--key <name>` / `--keys <seq>` | Tap a key or run a sequence with `+` chords (e.g., `2ND+UP,CLEAR`) |
 | `--screen-text` | Print the 16×8 ASCII `textShadow` grid (`$8508`–`$8587`) |
 | `--screen-pbm` / `--screen-png <path>` | Save the 96×64 monochrome LCD as binary PBM (`P4`) or PNG |

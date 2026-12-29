@@ -131,9 +131,11 @@ def main() -> int:
 
         basic_rom = tmp / "basic_test.rom"
         keypad_rom = tmp / "keypad_test.rom"
+        halted_rom = tmp / "halted_test.rom"
         test_8xp = tmp / "test_prog.8xp"
         out_pbm = tmp / "out_screen.pbm"
         out_png = tmp / "out_screen.png"
+        out_sav = tmp / "test_state.sav"
 
         print("[2/8] Testing --list-keys and --help...")
         help_res = run_emu(emu, ["--help"])
@@ -334,7 +336,130 @@ def main() -> int:
         trunc_8xk.write_bytes(b"**TIFL**" + b"X" * 20)
         expect_clean_json_error(["--load", str(trunc_8xk)], "truncated header .8xk")
 
-    print("ALL 8 TESTS PASSED!")
+        expect_clean_json_error(["--wait-idle", "0"], "--wait-idle 0")
+        expect_clean_json_error(["--wait-idle", "-5"], "--wait-idle -5")
+        expect_clean_json_error(["--wait-idle", "abc"], "--wait-idle abc")
+        expect_clean_json_error(
+            ["--save-state", str(tmp / "nonexistent_dir" / "state.sav")],
+            "--save-state unwritable path",
+        )
+
+        print("[9/11] Testing --wait-idle (early idle halt, busy-loop timeout, breakpoint stop)...")
+        wi_idle_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(halted_rom),
+                "--wait-idle", "2000",
+                "--json",
+            ],
+        )
+        wi_idle_doc = json.loads(wi_idle_res.stdout)
+        assert wi_idle_doc["ok"] is True
+        wi_idle = wi_idle_doc["results"][0]
+        assert wi_idle["type"] == "wait_idle", wi_idle
+        assert wi_idle["stop"] == "idle", wi_idle
+        assert wi_idle["max_ms"] == 2000, wi_idle
+        assert 0 < wi_idle["elapsed_ms"] < 2000, wi_idle
+        assert wi_idle["elapsed_ms"] == 60, f"expected 3x20ms=60ms, got {wi_idle}"
+
+        wi_to_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(basic_rom),
+                "--wait-idle", "100",
+                "--json",
+            ],
+        )
+        wi_to_doc = json.loads(wi_to_res.stdout)
+        assert wi_to_doc["ok"] is True
+        wi_to = wi_to_doc["results"][0]
+        assert wi_to["stop"] == "timeout", wi_to
+        assert wi_to["elapsed_ms"] == 100, wi_to
+
+        wi_bp_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(basic_rom),
+                "--break", "0080",
+                "--wait-idle", "1000",
+                "--json",
+            ],
+        )
+        wi_bp_doc = json.loads(wi_bp_res.stdout)
+        assert wi_bp_doc["ok"] is True
+        wi_bp = {r["type"]: r for r in wi_bp_doc["results"]}["wait_idle"]
+        assert wi_bp["stop"] == "breakpoint" and wi_bp["PC"] == "0080", wi_bp
+        assert wi_bp["elapsed_ms"] < 1000, wi_bp
+        print(
+            f"  OK: idle={wi_idle['elapsed_ms']}ms, timeout={wi_to['elapsed_ms']}ms, "
+            f"breakpoint={wi_bp['elapsed_ms']}ms @ PC={wi_bp['PC']}"
+        )
+
+        print("[10/11] Testing --auto-wait with --key and --keys...")
+        aw_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(halted_rom),
+                "--auto-wait",
+                "--key", "ENTER",
+                "--keys", "UP,DOWN",
+                "--json",
+            ],
+        )
+        aw_doc = json.loads(aw_res.stdout)
+        assert aw_doc["ok"] is True
+        aw_key = aw_doc["results"][0]
+        aw_keys = aw_doc["results"][1]
+        assert aw_key["type"] == "key" and aw_key["wait_stop"] == "idle", aw_key
+        assert aw_keys["type"] == "keys" and aw_keys["wait_stop"] == "idle", aw_keys
+        print(f"  OK: --auto-wait --key ({aw_key['wait_ms']}ms) & --keys ({aw_keys['wait_ms']}ms) verified")
+
+        print("[11/11] Testing --save-state and --sav round-trip (RAM & CPU state preserved)...")
+        save_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(halted_rom),
+                "--wait-idle", "1000",
+                "--load", str(test_8xp),
+                "--save-state", str(out_sav),
+                "--json",
+            ],
+        )
+        save_doc = json.loads(save_res.stdout)
+        assert save_doc["ok"] is True
+        save_item = {r["type"]: r for r in save_doc["results"]}["save_state"]
+        assert save_item["ok"] is True and out_sav.is_file(), save_item
+
+        # Restore into a fresh invocation with zero execution steps; verify modified RAM and CPU regs persisted.
+        restore_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(halted_rom),
+                "--sav", str(out_sav),
+                "--regs",
+                "--mem", "C200:1",
+                "--mem", "9D95:5",
+                "--json",
+            ],
+        )
+        restore_doc = json.loads(restore_res.stdout)
+        assert restore_doc["ok"] is True
+        r_regs = [r for r in restore_doc["results"] if r["type"] == "regs"][0]
+        r_mems = [r for r in restore_doc["results"] if r["type"] == "mem"]
+        assert r_regs["BC"] == "3344", r_regs
+        assert r_regs["AF"][:2] == "5A", r_regs
+        assert r_regs["halted"] == 1, r_regs
+        assert r_mems[0]["hex"] == "5A", r_mems[0]
+        assert r_mems[1]["hex"] == "3E99D300C9", r_mems[1]
+        print("  OK: --save-state / --sav preserved BC=3344, A=5A, HALT=1, $C200=5A, $9D95=3E99D300C9")
+
+    print("ALL 11 TESTS PASSED!")
     return 0
 
 

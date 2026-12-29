@@ -38,6 +38,9 @@
 
 #define TI84EMU_VERSION "0.1.0"
 #define DEFAULT_HOLD_MS 50
+#define DEFAULT_WAIT_IDLE_MS 5000u
+#define WAIT_IDLE_SLICE_MS 20u
+#define WAIT_IDLE_CONSECUTIVE_SLICES 3
 #define MAX_BREAKPOINTS 64
 
 static int g_quiet = 0;
@@ -141,10 +144,12 @@ void tilem_internal(TilemCalc *calc, const char *msg, ...)
 typedef enum {
     ACT_LOAD,
     ACT_RESET,
+    ACT_SAVE_STATE,
     ACT_BREAK,
     ACT_CLEAR_BREAKS,
     ACT_RUN_CYCLES,
     ACT_RUN_MS,
+    ACT_WAIT_IDLE,
     ACT_KEY,
     ACT_KEY_DOWN,
     ACT_KEY_UP,
@@ -178,6 +183,7 @@ static void print_usage(FILE *out)
         "                          ti83p ('p'), ti83pse ('s'), ti83 ('3')\n"
         "  --load-mode <ram|link>  .8xp load mode (default: ram -> $9D95 userMem)\n"
         "  --hold-ms <ms>          Default key tap hold duration in ms (default: 50)\n"
+        "  --auto-wait             Wait until idle (up to 5000 ms) after each --key/--keys step\n"
         "  --json                  Emit structured JSON output\n"
         "  --quiet                 Suppress libtilemcore warning logs on stderr\n"
         "  --list-keys             List all supported hardware key names and exit\n"
@@ -187,10 +193,13 @@ static void print_usage(FILE *out)
         "Ordered actions (repeatable, executed in CLI order):\n"
         "  --load <file.8xp|.8xk>  Load program/app file\n"
         "  --reset                 Reset calculator CPU & hardware\n"
+        "  --save-state <path>     Save TilEm .sav state file (RAM, LCD, CPU, hardware)\n"
         "  --break <addr>          Add PC execution breakpoint (hex like $4000 or 0x4000)\n"
         "  --clear-breaks          Remove all active breakpoints\n"
         "  --run-cycles <N>        Run up to N CPU clock cycles (or until breakpoint)\n"
         "  --run-ms <ms>           Run up to <ms> milliseconds (or until breakpoint)\n"
+        "  --wait-idle [max-ms]    Run in 20 ms slices until halted & LCD unchanged\n"
+        "                          for 3 slices (60 ms), breakpoint, or timeout (default: 5000)\n"
         "  --key <name>            Tap key (key-down, run hold-ms, key-up)\n"
         "  --key-down <name>       Press and hold hardware key (port $01 / ON)\n"
         "  --key-up <name>         Release hardware key\n"
@@ -546,7 +555,106 @@ static void emit_screen_text(FILE *out, TilemCalc *calc, int json_mode)
     fputs("  +----------------+\n", out);
 }
 
-static int run_key_tap(TilemCalc *calc, const char *name, int hold_ms)
+typedef struct {
+    uint32_t elapsed_ms;
+    uint32_t max_ms;
+    const char *stop;
+    word pc;
+} WaitIdleResult;
+
+static int lcd_frames_equal(const TilemLCDBuffer *a, const TilemLCDBuffer *b)
+{
+    int y;
+    if (a->width != b->width || a->height != b->height || a->contrast != b->contrast) {
+        return 0;
+    }
+    if (a->contrast == 0) {
+        /* When LCD is off or halted without poweronhalt, tilem_lcd_get_frame1 returns
+         * early with contrast == 0 without writing buf->data (leaving uninitialized memory). */
+        return 1;
+    }
+    if (!a->data || !b->data) {
+        return a->data == b->data;
+    }
+    /* Compare visible width bytes per row so rowstride padding never causes false diffs. */
+    for (y = 0; y < a->height; y++) {
+        if (memcmp(a->data + (size_t)y * a->rowstride,
+                   b->data + (size_t)y * b->rowstride,
+                   (size_t)a->width) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int run_wait_idle(TilemCalc *calc, uint32_t max_ms, WaitIdleResult *out)
+{
+    TilemLCDBuffer *prev = NULL;
+    TilemLCDBuffer *curr = NULL;
+    uint32_t elapsed_ms = 0;
+    int has_prev = 0;
+    int idle_slices = 0;
+    const char *stop_str = "timeout";
+
+    prev = tilem_lcd_buffer_new();
+    curr = tilem_lcd_buffer_new();
+    if (!prev || !curr) {
+        if (prev) tilem_lcd_buffer_free(prev);
+        if (curr) tilem_lcd_buffer_free(curr);
+        return -1;
+    }
+
+    while (elapsed_ms < max_ms) {
+        uint32_t slice_ms = max_ms - elapsed_ms;
+        int remaining_us = 0;
+        dword stop;
+
+        if (slice_ms > WAIT_IDLE_SLICE_MS) {
+            slice_ms = WAIT_IDLE_SLICE_MS;
+        }
+        stop = tilem_z80_run_time(calc, (int)(slice_ms * 1000u), &remaining_us);
+        elapsed_ms += slice_ms;
+
+        if (stop & (TILEM_STOP_BREAKPOINT | TILEM_STOP_INVALID_INST | TILEM_STOP_UNDOCUMENTED_INST)) {
+            stop_str = stop_reason_str(stop);
+            break;
+        }
+
+        tilem_lcd_get_frame1(calc, curr);
+        if (calc->z80.halted != 0) {
+            if (has_prev && lcd_frames_equal(prev, curr)) {
+                idle_slices++;
+            } else {
+                idle_slices = 1;
+            }
+            if (idle_slices >= WAIT_IDLE_CONSECUTIVE_SLICES) {
+                stop_str = "idle";
+                break;
+            }
+        } else {
+            idle_slices = 0;
+        }
+
+        {
+            TilemLCDBuffer *tmp = prev;
+            prev = curr;
+            curr = tmp;
+            has_prev = 1;
+        }
+    }
+
+    tilem_lcd_buffer_free(prev);
+    tilem_lcd_buffer_free(curr);
+
+    out->elapsed_ms = elapsed_ms;
+    out->max_ms = max_ms;
+    out->stop = stop_str;
+    out->pc = calc->z80.r.pc.w.l;
+    return 0;
+}
+
+static int run_key_tap(TilemCalc *calc, const char *name, int hold_ms,
+                       int auto_wait, WaitIdleResult *wait_out)
 {
     int sc = ti84_key_from_name(name);
     int remaining = 0;
@@ -557,14 +665,30 @@ static int run_key_tap(TilemCalc *calc, const char *name, int hold_ms)
     tilem_keypad_press_key(calc, sc);
     tilem_z80_run_time(calc, hold_ms * 1000, &remaining);
     tilem_keypad_release_key(calc, sc);
+    if (auto_wait) {
+        WaitIdleResult wr;
+        if (run_wait_idle(calc, DEFAULT_WAIT_IDLE_MS, &wr) != 0) {
+            return -1;
+        }
+        if (wait_out) {
+            *wait_out = wr;
+        }
+    }
     return 0;
 }
 
-static int run_key_sequence(TilemCalc *calc, const char *seq, int hold_ms)
+static int run_key_sequence(TilemCalc *calc, const char *seq, int hold_ms,
+                            int auto_wait, uint32_t *total_wait_ms, const char **last_wait_stop)
 {
     char *copy = strdup(seq);
     char *save_tok = NULL;
     char *tok;
+    if (total_wait_ms) {
+        *total_wait_ms = 0;
+    }
+    if (last_wait_stop) {
+        *last_wait_stop = NULL;
+    }
     if (!copy) {
         return -1;
     }
@@ -593,6 +717,23 @@ static int run_key_sequence(TilemCalc *calc, const char *seq, int hold_ms)
         for (i = 0; i < count; i++) {
             tilem_keypad_release_key(calc, scancodes[i]);
         }
+        if (auto_wait) {
+            WaitIdleResult wr;
+            if (run_wait_idle(calc, DEFAULT_WAIT_IDLE_MS, &wr) != 0) {
+                free(copy);
+                return -1;
+            }
+            if (total_wait_ms) {
+                *total_wait_ms += wr.elapsed_ms;
+            }
+            if (last_wait_stop) {
+                *last_wait_stop = wr.stop;
+            }
+            if (strcmp(wr.stop, "idle") != 0 && strcmp(wr.stop, "timeout") != 0) {
+                /* Stop sequence immediately on breakpoint / invalid / undocumented instruction. */
+                break;
+            }
+        }
         tok = strtok_r(NULL, ",", &save_tok);
     }
     free(copy);
@@ -606,6 +747,7 @@ int main(int argc, char **argv)
     const char *model_arg = "ti84p";
     Ti84LoadMode load_mode = TI84_LOAD_MODE_RAM;
     int hold_ms = DEFAULT_HOLD_MS;
+    int auto_wait = 0;
     int json_mode = 0;
     int list_keys = 0;
 
@@ -638,6 +780,8 @@ int main(int argc, char **argv)
             return 0;
         } else if (strcmp(a, "--list-keys") == 0) {
             list_keys = 1;
+        } else if (strcmp(a, "--auto-wait") == 0) {
+            auto_wait = 1;
         } else if (strcmp(a, "--json") == 0) {
             json_mode = 1;
         } else if (strcmp(a, "--quiet") == 0) {
@@ -671,6 +815,8 @@ int main(int argc, char **argv)
             actions[n_actions++] = (Action){ ACT_LOAD, argv[++i] };
         } else if (strcmp(a, "--reset") == 0) {
             actions[n_actions++] = (Action){ ACT_RESET, NULL };
+        } else if (strcmp(a, "--save-state") == 0 && i + 1 < (size_t)argc) {
+            actions[n_actions++] = (Action){ ACT_SAVE_STATE, argv[++i] };
         } else if (strcmp(a, "--break") == 0 && i + 1 < (size_t)argc) {
             actions[n_actions++] = (Action){ ACT_BREAK, argv[++i] };
         } else if (strcmp(a, "--clear-breaks") == 0) {
@@ -679,6 +825,17 @@ int main(int argc, char **argv)
             actions[n_actions++] = (Action){ ACT_RUN_CYCLES, argv[++i] };
         } else if (strcmp(a, "--run-ms") == 0 && i + 1 < (size_t)argc) {
             actions[n_actions++] = (Action){ ACT_RUN_MS, argv[++i] };
+        } else if (strcmp(a, "--wait-idle") == 0) {
+            const char *opt_ms = NULL;
+            if (i + 1 < (size_t)argc) {
+                const char *next = argv[i + 1];
+                /* Consume explicit max-ms token (including negative numbers like -5 for clean rejection),
+                 * while leaving CLI flags like --screen-text untouched. */
+                if (next[0] != '-' || (next[0] == '-' && isdigit((unsigned char)next[1]))) {
+                    opt_ms = argv[++i];
+                }
+            }
+            actions[n_actions++] = (Action){ ACT_WAIT_IDLE, opt_ms };
         } else if (strcmp(a, "--key") == 0 && i + 1 < (size_t)argc) {
             actions[n_actions++] = (Action){ ACT_KEY, argv[++i] };
         } else if (strcmp(a, "--key-down") == 0 && i + 1 < (size_t)argc) {
@@ -835,6 +992,56 @@ int main(int argc, char **argv)
                     puts("Calculator reset.");
                 }
                 break;
+            case ACT_SAVE_STATE: {
+                FILE *out_sav = fopen(act.arg, "wb");
+                int save_rc = -1;
+                int write_err = 0;
+                int close_rc = 0;
+                if (!out_sav) {
+                    char err[256];
+                    snprintf(err, sizeof(err), "failed to open state file '%s': %s",
+                             act.arg, strerror(errno));
+                    fprintf(stderr, "ti84emu: %s\n", err);
+                    if (json_mode) {
+                        JSON_SEP();
+                        fputs("{\"type\":\"save_state\",\"path\":", stdout);
+                        json_escape(stdout, act.arg);
+                        fputs(",\"ok\":false,\"error\":", stdout);
+                        json_escape(stdout, err);
+                        fputc('}', stdout);
+                    }
+                    exit_code = 1;
+                    break;
+                }
+                save_rc = tilem_calc_save_state(calc, NULL, out_sav);
+                /* state.c does not check fprintf errors when romfile is NULL. */
+                write_err = ferror(out_sav);
+                close_rc = fclose(out_sav);
+                if (save_rc != 0 || write_err || close_rc != 0) {
+                    char err[256];
+                    snprintf(err, sizeof(err), "failed to save state to '%s'", act.arg);
+                    fprintf(stderr, "ti84emu: %s\n", err);
+                    if (json_mode) {
+                        JSON_SEP();
+                        fputs("{\"type\":\"save_state\",\"path\":", stdout);
+                        json_escape(stdout, act.arg);
+                        fputs(",\"ok\":false,\"error\":", stdout);
+                        json_escape(stdout, err);
+                        fputc('}', stdout);
+                    }
+                    exit_code = 1;
+                    break;
+                }
+                if (json_mode) {
+                    JSON_SEP();
+                    fputs("{\"type\":\"save_state\",\"path\":", stdout);
+                    json_escape(stdout, act.arg);
+                    fputs(",\"ok\":true}", stdout);
+                } else {
+                    printf("Saved state: %s\n", act.arg);
+                }
+                break;
+            }
             case ACT_BREAK: {
                 uint32_t addr = 0;
                 if (parse_u32(act.arg, 16, &addr) != 0 || n_bps >= MAX_BREAKPOINTS) {
@@ -923,8 +1130,42 @@ int main(int argc, char **argv)
                 }
                 break;
             }
-            case ACT_KEY:
-                if (run_key_tap(calc, act.arg, hold_ms) != 0) {
+            case ACT_WAIT_IDLE: {
+                uint32_t max_ms = DEFAULT_WAIT_IDLE_MS;
+                WaitIdleResult wr;
+                if (act.arg != NULL) {
+                    if (parse_u32(act.arg, 10, &max_ms) != 0 || max_ms == 0) {
+                        char err[128];
+                        snprintf(err, sizeof(err), "invalid --wait-idle max-ms '%s'", act.arg);
+                        fprintf(stderr, "ti84emu: %s\n", err);
+                        JSON_ERR(err);
+                        exit_code = 2;
+                        break;
+                    }
+                }
+                if (run_wait_idle(calc, max_ms, &wr) != 0) {
+                    const char *err = "failed to allocate LCD buffer for --wait-idle";
+                    fprintf(stderr, "ti84emu: %s\n", err);
+                    JSON_ERR(err);
+                    exit_code = 1;
+                    break;
+                }
+                if (json_mode) {
+                    JSON_SEP();
+                    fprintf(stdout,
+                            "{\"type\":\"wait_idle\",\"elapsed_ms\":%u,\"max_ms\":%u,"
+                            "\"stop\":\"%s\",\"PC\":\"%04X\"}",
+                            (unsigned)wr.elapsed_ms, (unsigned)wr.max_ms,
+                            wr.stop, (unsigned)wr.pc);
+                } else {
+                    printf("Waited %u ms (stop=%s, PC=%04X)\n",
+                           (unsigned)wr.elapsed_ms, wr.stop, (unsigned)wr.pc);
+                }
+                break;
+            }
+            case ACT_KEY: {
+                WaitIdleResult wr = {0, 0, NULL, 0};
+                if (run_key_tap(calc, act.arg, hold_ms, auto_wait, &wr) != 0) {
                     char err[128];
                     snprintf(err, sizeof(err), "unknown key name '%s'", act.arg);
                     JSON_ERR(err);
@@ -935,11 +1176,20 @@ int main(int argc, char **argv)
                     JSON_SEP();
                     fputs("{\"type\":\"key\",\"key\":", stdout);
                     json_escape(stdout, act.arg);
-                    fprintf(stdout, ",\"hold_ms\":%d}", hold_ms);
+                    fprintf(stdout, ",\"hold_ms\":%d", hold_ms);
+                    if (auto_wait && wr.stop) {
+                        fprintf(stdout, ",\"wait_ms\":%u,\"wait_stop\":\"%s\"",
+                                (unsigned)wr.elapsed_ms, wr.stop);
+                    }
+                    fputc('}', stdout);
+                } else if (auto_wait && wr.stop) {
+                    printf("Tapped key %s (%d ms, wait=%u ms %s)\n",
+                           act.arg, hold_ms, (unsigned)wr.elapsed_ms, wr.stop);
                 } else {
                     printf("Tapped key %s (%d ms)\n", act.arg, hold_ms);
                 }
                 break;
+            }
             case ACT_KEY_DOWN: {
                 int sc = ti84_key_from_name(act.arg);
                 if (sc < 0) {
@@ -982,8 +1232,10 @@ int main(int argc, char **argv)
                 }
                 break;
             }
-            case ACT_KEYS:
-                if (run_key_sequence(calc, act.arg, hold_ms) != 0) {
+            case ACT_KEYS: {
+                uint32_t wait_ms = 0;
+                const char *wait_stop = NULL;
+                if (run_key_sequence(calc, act.arg, hold_ms, auto_wait, &wait_ms, &wait_stop) != 0) {
                     char err[128];
                     snprintf(err, sizeof(err), "invalid key sequence '%s'", act.arg);
                     JSON_ERR(err);
@@ -994,11 +1246,20 @@ int main(int argc, char **argv)
                     JSON_SEP();
                     fputs("{\"type\":\"keys\",\"seq\":", stdout);
                     json_escape(stdout, act.arg);
-                    fprintf(stdout, ",\"hold_ms\":%d}", hold_ms);
+                    fprintf(stdout, ",\"hold_ms\":%d", hold_ms);
+                    if (auto_wait && wait_stop) {
+                        fprintf(stdout, ",\"wait_ms\":%u,\"wait_stop\":\"%s\"",
+                                (unsigned)wait_ms, wait_stop);
+                    }
+                    fputc('}', stdout);
+                } else if (auto_wait && wait_stop) {
+                    printf("Sent key sequence: %s (wait=%u ms %s)\n",
+                           act.arg, (unsigned)wait_ms, wait_stop);
                 } else {
                     printf("Sent key sequence: %s\n", act.arg);
                 }
                 break;
+            }
             case ACT_SCREEN_TEXT:
                 JSON_SEP();
                 emit_screen_text(stdout, calc, json_mode);

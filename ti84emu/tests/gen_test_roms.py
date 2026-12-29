@@ -307,10 +307,32 @@ def build_test_8xp(out_path: Path) -> None:
     out_path.write_bytes(header + entry + struct.pack("<H", checksum))
 
 
+def build_halted_test_rom(out_path: Path) -> None:
+    """Synthetic ROM that sets registers/RAM markers and executes DI + HALT."""
+    rom = bytearray([0x00] * ROM_SIZE)
+    write_boot_trampoline(rom)
+
+    e = Z80Emitter(0x0000)
+    e.di()
+    emit_ram_map(e)
+    e.ld_sp_nn(0xC000)
+    e.ld_a_n(0x5A)
+    e.ld_mem_a(0xC200)
+    e.ld_bc_nn(0x3344)
+    e.label("halt_loop")
+    e.emit(0x76)  # HALT (stays halted with DI; loop back if timer wakes HALT)
+    e.jr("halt_loop")
+
+    code = e.finish()
+    rom[0:len(code)] = code
+    out_path.write_bytes(rom)
+
+
 def main() -> None:
     here = Path(__file__).resolve().parent
     build_basic_test_rom(here / "basic_test.rom")
     build_keypad_test_rom(here / "keypad_test.rom")
+    build_halted_test_rom(here / "halted_test.rom")
     build_test_8xp(here / "test_prog.8xp")
     print(f"Generated synthetic test ROMs and test_prog.8xp in {here}")
 
