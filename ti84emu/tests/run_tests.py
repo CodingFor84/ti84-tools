@@ -478,6 +478,7 @@ def main() -> int:
         assert ocr["rows"][0] == "AB CD           ", repr(ocr["rows"][0])
         assert ocr["rows"][1] == "1:              ", repr(ocr["rows"][1])
         assert ocr["rows"][2] == "A B             ", repr(ocr["rows"][2])
+        assert ocr["rows"][3] == "W   D ?         ", repr(ocr["rows"][3])
         assert ocr["highlighted"] == [
             {"row": 0, "col": 3, "text": "CD"},
             {"row": 1, "col": 0, "text": "1:"},
@@ -499,6 +500,7 @@ def main() -> int:
             "  |AB CD           |",
             "  |1:              |",
             "  |A B             |",
+            "  |W   D ?         |",
             "Highlighted:",
             '  row 0 col 3: "CD"',
             '  row 1 col 0: "1:"',

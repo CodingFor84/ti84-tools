@@ -140,13 +140,28 @@ ti84emu --rom <path> [global options] [ordered actions...]
 | `--save-state <path>` / `--sav <path>` | Save or load a TilEm `.sav` state snapshot (RAM, LCD, CPU, hardware) |
 | `--key <name>` / `--keys <seq>` | Tap a key or run a sequence with `+` chords (e.g., `2ND+UP,CLEAR`) |
 | `--screen-text` | Print the 16×8 ASCII `textShadow` grid (`$8508`–`$8587`) |
-| `--screen-ocr` | Decode the 96×64 LCD into a 16×8 ASCII grid and list highlighted (inverted-video) spans |
+| `--screen-ocr` | Decode the 96×64 LCD into a 16×8 ASCII grid via strict exact 5×7 matching (`?` for unrecognized/small-font cells) and list highlighted spans |
 | `--screen-pbm` / `--screen-png <path>` | Save the 96×64 monochrome LCD as binary PBM (`P4`) or PNG |
 | `--regs` | Print Z80 registers, flags, and active Flash/RAM page mapping |
 | `--mem <addr>:<len>` | Hex + ASCII dump of Z80 logical address space |
 | `--search <str>` / `--search-hex <bytes>` | Search all Flash ROM and RAM pages |
 | `--json` / `--quiet` | Emit structured JSON output / suppress `libtilemcore` warnings |
 | `--list-keys` | List all 50 supported hardware key names and exit |
+
+### Cold-Booting a Fresh TI-84+ ROM
+
+When booting a real TI-84+ `.rom` without a `.sav` file, the calculator starts powered off (`PC=0C98`). Wake it with `ON` and clear the initial `RAM cleared` prompt before sending menu keys—or save a ready state once for fast subsequent runs:
+
+```bash
+# Cold boot once and save a ready-to-use homescreen state
+ti84emu --quiet --rom ti84plus.rom --auto-wait \
+  --run-ms 500 --key ON --wait-idle 5000 --key CLEAR \
+  --save-state ready.sav
+
+# Reuse the saved state in later test runs
+ti84emu --quiet --rom ti84plus.rom --sav ready.sav --auto-wait \
+  --key PRGM --screen-ocr
+```
 
 For every option, example, and implementation note, see [`ti84emu/README.md`](ti84emu/README.md). For assembling `.8xp` programs and signing `.8xk` Flash apps, see [`z80-toolchain/README.md`](z80-toolchain/README.md).
 

@@ -157,10 +157,6 @@ cleanup:
 #define TI84_GLYPH_H 7
 #define TI84_GLYPH_PIXELS (TI84_GLYPH_W * TI84_GLYPH_H)
 
-/* Maximum weighted Hamming distance accepted for a glyph match (out of 35 px). */
-#define TI84_OCR_MAX_DIST 7
-/* Penalty added when matching a glyph shifted by 1 pixel in X or Y so unshifted matches win ties. */
-#define TI84_OCR_SHIFT_PENALTY 2
 /* Black-pixel count in the 5x7 core at or above which a cell is treated as a solid block/cursor. */
 #define TI84_OCR_SOLID_THRESHOLD 34
 
@@ -206,8 +202,8 @@ static const FontGlyph5x7 k_font5x7[] = {
     { 'S', { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E } },
     { 'T', { 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 } },
     { 'U', { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E } },
-    { 'V', { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 } },
-    { 'W', { 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11 } },
+    { 'V', { 0x11, 0x11, 0x11, 0x11, 0x0A, 0x0A, 0x04 } },
+    { 'W', { 0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A } },
     { 'X', { 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 } },
     { 'Y', { 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 } },
     { 'Z', { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F } },
@@ -245,7 +241,7 @@ static const FontGlyph5x7 k_font5x7[] = {
     { '(', { 0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02 } },
     { ')', { 0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08 } },
     { '.', { 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C } },
-    { ',', { 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08 } },
+    { ',', { 0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08 } },
     { '-', { 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00 } },
     { '+', { 0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00 } },
     { '*', { 0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00 } },
@@ -265,63 +261,75 @@ static const FontGlyph5x7 k_font5x7[] = {
     { '%', { 0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03 } },
     { '&', { 0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D } },
 
-    /* Menu scroll arrows mapped to ASCII fallbacks */
+    /* Menu scroll and selection arrows mapped to ASCII fallbacks */
+    { '>', { 0x00, 0x08, 0x0C, 0x0E, 0x0C, 0x08, 0x00 } },
     { 'v', { 0x04, 0x04, 0x04, 0x04, 0x15, 0x0E, 0x04 } },
     { '^', { 0x04, 0x0E, 0x15, 0x04, 0x04, 0x04, 0x04 } }
 };
 
-static int popcount5(unsigned int v)
+static int sample_window_5x7(const TilemLCDBuffer *frm,
+                             int w,
+                             int h,
+                             int x0,
+                             int y0,
+                             unsigned char out_rows[TI84_GLYPH_H])
 {
-    int n = 0;
-    v &= 0x1Fu;
-    while (v) {
-        n += (int)(v & 1u);
-        v >>= 1;
-    }
-    return n;
-}
+    int dy, dx;
+    int black = 0;
 
-static int glyph_distance(const unsigned char cell[TI84_GLYPH_H],
-                          const unsigned char glyph[TI84_GLYPH_H],
-                          int inverted,
-                          int dx,
-                          int dy)
-{
-    int dist = 0;
-    int y;
-    unsigned int bg = inverted ? 0x1Fu : 0x00u;
-
-    for (y = 0; y < TI84_GLYPH_H; y++) {
-        int gy = y - dy;
-        unsigned int expected = bg;
-        if (gy >= 0 && gy < TI84_GLYPH_H) {
-            unsigned int row = (unsigned int)(glyph[gy] & 0x1Fu);
-            if (dx > 0) {
-                row = (row >> dx) & 0x1Fu;
-            } else if (dx < 0) {
-                row = (row << (-dx)) & 0x1Fu;
+    for (dy = 0; dy < TI84_GLYPH_H; dy++) {
+        unsigned char bits = 0;
+        int y = y0 + dy;
+        if (frm->data && y >= 0 && y < h) {
+            for (dx = 0; dx < TI84_GLYPH_W; dx++) {
+                int x = x0 + dx;
+                if (x >= 0 && x < w && frm->data[y * frm->rowstride + x]) {
+                    bits |= (unsigned char)(1u << (TI84_GLYPH_W - 1 - dx));
+                    black++;
+                }
             }
-            expected = inverted ? (row ^ 0x1Fu) : row;
         }
-        dist += popcount5((unsigned int)(cell[y] ^ expected));
+        out_rows[dy] = bits;
     }
-    return dist;
+    return black;
 }
 
-static char match_cell_5x7(const unsigned char cell[TI84_GLYPH_H],
-                           int core_black,
+static int glyph_exact_match(const unsigned char win[TI84_GLYPH_H],
+                             const unsigned char glyph[TI84_GLYPH_H],
+                             int inverted)
+{
+    int y;
+    for (y = 0; y < TI84_GLYPH_H; y++) {
+        unsigned int expected = (unsigned int)(glyph[y] & 0x1Fu);
+        if (inverted) {
+            expected ^= 0x1Fu;
+        }
+        if ((unsigned int)(win[y] & 0x1Fu) != expected) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static char match_cell_5x7(const TilemLCDBuffer *frm,
+                           int w,
+                           int h,
+                           int x0,
+                           int y0,
                            int *out_inverted,
                            int *out_is_solid)
 {
-    size_t i;
-    int best_score = TI84_OCR_MAX_DIST + 1;
-    char best_ch = '?';
-    int best_inv = 0;
-    static const int shifts[5][2] = { {0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1} };
+    unsigned char win[TI84_GLYPH_H];
+    int core_black;
+    size_t s, i;
+    /* Try unshifted cell first, then +/-1px framebuffer shifts (e.g. right-aligned "Done" at x0-1). */
+    static const int shifts[5][2] = { {0, 0}, {-1, 0}, {1, 0}, {0, 1}, {0, -1} };
     size_t n_glyphs = sizeof(k_font5x7) / sizeof(k_font5x7[0]);
 
     *out_is_solid = 0;
     *out_inverted = 0;
+
+    core_black = sample_window_5x7(frm, w, h, x0, y0, win);
 
     /* Fast path: blank white 5x7 core (ignores any 1px border in column 5 or row 7). */
     if (core_black == 0) {
@@ -330,38 +338,27 @@ static char match_cell_5x7(const unsigned char cell[TI84_GLYPH_H],
 
     /* Fast path: solid black cursor or inverted space block.
      * Also match the 5x6 TI-84+ blinking homescreen block cursor (top row blank, rows 1..6 solid). */
-    if (core_black >= TI84_OCR_SOLID_THRESHOLD || (core_black == 30 && cell[0] == 0x00)) {
+    if (core_black >= TI84_OCR_SOLID_THRESHOLD || (core_black == 30 && win[0] == 0x00)) {
         *out_is_solid = 1;
         return ' ';
     }
 
-    for (i = 0; i < n_glyphs; i++) {
-        int inv;
-        for (inv = 0; inv <= 1; inv++) {
-            size_t s;
-            for (s = 0; s < 5; s++) {
-                int dx = shifts[s][0];
-                int dy = shifts[s][1];
-                int penalty = (dx != 0 || dy != 0) ? TI84_OCR_SHIFT_PENALTY : 0;
-                int score = glyph_distance(cell, k_font5x7[i].rows, inv, dx, dy) + penalty;
-                if (score < best_score) {
-                    best_score = score;
-                    best_ch = k_font5x7[i].ch;
-                    best_inv = inv;
-                    if (best_score == 0) {
-                        *out_inverted = best_inv;
-                        return best_ch;
-                    }
+    for (s = 0; s < 5; s++) {
+        if (s > 0) {
+            sample_window_5x7(frm, w, h, x0 + shifts[s][0], y0 + shifts[s][1], win);
+        }
+        for (i = 0; i < n_glyphs; i++) {
+            int inv;
+            for (inv = 0; inv <= 1; inv++) {
+                if (glyph_exact_match(win, k_font5x7[i].rows, inv)) {
+                    *out_inverted = inv;
+                    return k_font5x7[i].ch;
                 }
             }
         }
     }
 
-    if (best_score <= TI84_OCR_MAX_DIST) {
-        *out_inverted = best_inv;
-        return best_ch;
-    }
-
+    /* Strict matching: output '?' rather than guessing a misleading "closest" glyph. */
     return '?';
 }
 
@@ -386,31 +383,15 @@ int ti84_ocr_lcd(TilemCalc *calc, Ti84OcrResult *out)
     w = frm->width > 0 ? frm->width : calc->hw.lcdwidth;
     h = frm->height > 0 ? frm->height : calc->hw.lcdheight;
 
-    /* Step 1: Decode each 6x8 cell using its 5x7 glyph core (x=0..4, y=0..6). */
+    /* Step 1: Decode each 6x8 cell using exact 5x7 matching (with +/-1px framebuffer shifts). */
     for (r = 0; r < TI84_TEXT_ROWS; r++) {
         for (c = 0; c < TI84_TEXT_COLS; c++) {
-            unsigned char core[TI84_GLYPH_H];
-            int core_black = 0;
-            int dy, dx;
             int inv = 0;
             int is_solid = 0;
 
-            for (dy = 0; dy < TI84_GLYPH_H; dy++) {
-                unsigned char bits = 0;
-                int y = r * TI84_CELL_H + dy;
-                if (frm->data && y < h) {
-                    for (dx = 0; dx < TI84_GLYPH_W; dx++) {
-                        int x = c * TI84_CELL_W + dx;
-                        if (x < w && frm->data[y * frm->rowstride + x]) {
-                            bits |= (unsigned char)(1u << (TI84_GLYPH_W - 1 - dx));
-                            core_black++;
-                        }
-                    }
-                }
-                core[dy] = bits;
-            }
-
-            out->rows[r][c] = match_cell_5x7(core, core_black, &inv, &is_solid);
+            out->rows[r][c] = match_cell_5x7(frm, w, h,
+                                             c * TI84_CELL_W, r * TI84_CELL_H,
+                                             &inv, &is_solid);
             out->inverted[r][c] = (unsigned char)inv;
             solid[r][c] = (unsigned char)is_solid;
         }

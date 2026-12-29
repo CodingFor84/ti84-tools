@@ -72,7 +72,7 @@ Actions are **repeatable** and execute in **exact CLI order**, so scripts and de
 | `--key-up <name>` | Release a hardware key. |
 | `--keys <seq>` | Comma-separated key sequence; join with `+` for simultaneous chords (e.g. `UP,ENTER` or `2ND+UP,CLEAR`). |
 | `--screen-text` | Dump 16×8 ASCII grid from `textShadow` at `$8508`–`$8587` (**not** `$86E8`). |
-| `--screen-ocr` | Decode the 96×64 monochrome LCD framebuffer into a fixed 16×8 ASCII grid using a clean-room 5×7 font (normal and inverted video) and list contiguous highlighted spans. |
+| `--screen-ocr` | Decode the 96×64 monochrome LCD framebuffer into a fixed 16×8 ASCII grid using strict exact 5×7 matching (normal/inverted video and `±1px` shift support for right-aligned OS text; unrecognized or small-font cells output `?`) and list contiguous highlighted spans. |
 | `--screen-pbm <path>` | Capture 96×64 monochrome LCD framebuffer as binary PBM (`P4`). |
 | `--screen-png <path>` | Capture 96×64 monochrome LCD framebuffer as 8-bit grayscale PNG. |
 | `--regs` | Dump Z80 registers (`AF`, `BC`, `DE`, `HL`, `IX`, `IY`, `SP`, `PC`, shadow regs, `I`, `R`, `IFF1/2`, `IM`, flags) and bank page map. |
@@ -110,6 +110,16 @@ ti84emu --quiet --rom ti84p.rom \
   ],
   "ok": true
 }
+```
+
+### Cold-Booting a Fresh TI-84+ ROM
+
+A freshly booted TI-84+ `.rom` (without `--sav`) starts powered off at `PC=0C98`. Scripts must tap `ON` and clear the `RAM cleared` splash screen before interacting with menus (or capture a reusable `.sav` snapshot once):
+
+```bash
+ti84emu --quiet --rom ti84plus.rom --auto-wait \
+  --run-ms 500 --key ON --wait-idle 5000 --key CLEAR \
+  --save-state ready.sav
 ```
 
 ## Implementation Notes

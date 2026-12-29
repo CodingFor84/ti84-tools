@@ -337,6 +337,7 @@ def build_ocr_test_rom(out_path: Path) -> None:
         "B": [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
         "C": [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
         "D": [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+        "W": [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A],
         "1": [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
         ":": [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
     }
@@ -376,6 +377,20 @@ def build_ocr_test_rom(out_path: Path) -> None:
     draw_cell(2, 0, "A", True)
     draw_cell(2, 1, " ", True)
     draw_cell(2, 2, "B", True)
+
+    # Row 3: "W" at col 0, 1px-left-shifted "D" at col 4 (x=23, simulating right-aligned OS text),
+    # and an unrecognized inverted mini-badge at col 6 (must decode as '?' with no false highlight).
+    draw_cell(3, 0, "W", False)
+    pat_d = glyphs["D"]
+    for dy in range(7):
+        for dx in range(5):
+            if (pat_d[dy] >> (4 - dx)) & 1:
+                set_px(4 * 6 - 1 + dx, 3 * 8 + dy, 1)
+    badge = [0x1F, 0x1B, 0x15, 0x11, 0x15, 0x15, 0x1F]
+    for dy in range(7):
+        for dx in range(5):
+            if (badge[dy] >> (4 - dx)) & 1:
+                set_px(6 * 6 + dx, 3 * 8 + dy, 1)
 
     # Pack column-major (12 cols x 64 rows = 768 bytes) for LCD X-increment mode
     lcd_bytes = bytearray()
