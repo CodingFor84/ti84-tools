@@ -40,6 +40,6 @@
 #undef WORDS_BIGENDIAN
 
 #define PACKAGE_NAME "ti84emu"
-#define PACKAGE_VERSION "0.1.0"
+#define PACKAGE_VERSION "0.2.0"
 
 #endif /* _TI84EMU_CONFIG_H */

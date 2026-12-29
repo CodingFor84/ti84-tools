@@ -36,7 +36,7 @@
 #include "screen.h"
 #include "ti8xp.h"
 
-#define TI84EMU_VERSION "0.1.0"
+#define TI84EMU_VERSION "0.2.0"
 #define DEFAULT_HOLD_MS 50
 #define DEFAULT_WAIT_IDLE_MS 5000u
 #define WAIT_IDLE_SLICE_MS 20u
