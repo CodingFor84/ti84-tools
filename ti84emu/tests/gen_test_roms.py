@@ -2,7 +2,7 @@
 """Generate tiny synthetic open-source TI-84+ Z80 test ROMs and a test .8xp file.
 
 These ROMs contain zero proprietary TI code. They are strictly minimal Z80
-instruction sequences used to verify tools/ti84emu in automated CI tests.
+instruction sequences used to verify ti84emu in automated CI tests.
 """
 
 from pathlib import Path

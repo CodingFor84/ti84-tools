@@ -1,7 +1,8 @@
 /*
- * Minimal headless config.h for TilEm2 libtilemcore on little-endian Linux.
+ * Minimal headless config.h for TilEm2 libtilemcore on little-endian hosts
+ * (Linux, macOS, Windows).
  *
- * CRITICAL (Ticket 28 / emu/tilem.h):
+ * CRITICAL (third_party/tilem-emu/tilem.h):
  *   tilem.h checks `#ifdef WORDS_BIGENDIAN`, NOT `#if WORDS_BIGENDIAN`.
  *   Always `#undef WORDS_BIGENDIAN` on little-endian hosts (x86_64/arm64).
  */

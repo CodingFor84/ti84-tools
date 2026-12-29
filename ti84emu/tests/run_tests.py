@@ -22,6 +22,7 @@ def run_emu(emu: Path, args: list[str], *, check: bool = True) -> subprocess.Com
         [str(emu), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=check,
     )
 

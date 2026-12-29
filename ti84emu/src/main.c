@@ -1,5 +1,5 @@
 /*
- * ti84emu - Headless Linux TI-84+ (monochrome Z80) emulator CLI
+ * ti84emu - Headless cross-platform TI-84+ (monochrome Z80) emulator CLI
  * Built on TilEm2 libtilemcore (LGPL-2.1+).
  */
 
@@ -166,7 +166,7 @@ typedef struct {
 static void print_usage(FILE *out)
 {
     fputs(
-        "ti84emu " TI84EMU_VERSION " - Headless Linux TI-84+ (Z80) emulator CLI\n"
+        "ti84emu " TI84EMU_VERSION " - Headless cross-platform TI-84+ (Z80) emulator CLI\n"
         "\n"
         "Usage:\n"
         "  ti84emu --rom <path> [options] [actions...]\n"
