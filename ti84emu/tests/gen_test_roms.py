@@ -468,12 +468,121 @@ def build_ocr_test_rom(out_path: Path) -> None:
     out_path.write_bytes(rom)
 
 
+def build_crash_exc_test_rom(out_path: Path) -> None:
+    """Synthetic ROM that loads recognizable registers and jumps into protected
+    RAM page 0 at $C000, triggering TILEM_EXC_RAM_EXEC immediately."""
+    rom = bytearray([0x00] * ROM_SIZE)
+    write_boot_trampoline(rom)
+
+    e = Z80Emitter(0x0000)
+    e.di()
+    emit_ram_map(e)
+    e.ld_sp_nn(0xBF00)
+    e.ld_bc_nn(0xDEAD)
+    e.ld_de_nn(0xBEEF)
+    e.ld_a_n(0x77)
+    e.jp_abs(0xC000)  # RAM page 0 offset 0x0000 -> restricted RAM exec exception
+
+    code = e.finish()
+    rom[0:len(code)] = code
+    out_path.write_bytes(rom)
+
+
+def build_ram_cleared_test_rom(out_path: Path) -> None:
+    """Synthetic ROM drawing 'RAM cleared' on LCD row 3 via ports $10/$11."""
+    glyphs = {
+        "R": [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        "A": [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        "M": [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        "c": [0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E],
+        "l": [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        "e": [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        "a": [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        "r": [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        "d": [0x01, 0x01, 0x0D, 0x13, 0x11, 0x11, 0x0F],
+    }
+    fb = [[0] * 12 for _ in range(64)]
+
+    def set_px(x: int, y: int) -> None:
+        if 0 <= x < 96 and 0 <= y < 64:
+            fb[y][x >> 3] |= 0x80 >> (x & 7)
+
+    msg = "  RAM cleared   "
+    for col, ch in enumerate(msg):
+        pat = glyphs.get(ch)
+        if not pat:
+            continue
+        x0, y0 = col * 6, 3 * 8
+        for dy in range(7):
+            for dx in range(5):
+                if (pat[dy] >> (4 - dx)) & 1:
+                    set_px(x0 + dx, y0 + dy)
+
+    lcd_bytes = bytearray()
+    for col_byte in range(12):
+        for y in range(64):
+            lcd_bytes.append(fb[y][col_byte])
+
+    rom = bytearray([0x00] * ROM_SIZE)
+    write_boot_trampoline(rom)
+
+    e = Z80Emitter(0x0000)
+    e.di()
+    emit_ram_map(e)
+    e.ld_sp_nn(0xC000)
+
+    def emit_lcd_delay() -> None:
+        e.emit(0x16, 0x18)  # LD D, 24
+        lbl = f"d_{len(e.buf)}"
+        e.label(lbl)
+        e.emit(0x15)        # DEC D
+        e.jr_nz(lbl)
+
+    for cmd in (0x03, 0x01, 0x05, 0xD8):
+        e.ld_a_n(cmd)
+        e.out_n_a(0x10)
+        emit_lcd_delay()
+
+    e.ld_hl_label("lcd_data")
+    e.emit(0x0E, 0x0C)  # LD C, 12
+    e.label("col_loop")
+    e.ld_a_n(0x80)
+    e.out_n_a(0x10)
+    emit_lcd_delay()
+    e.emit(0x3E, 0x2C)
+    e.emit(0x91)
+    e.out_n_a(0x10)
+    emit_lcd_delay()
+    e.ld_b_n(64)
+    e.label("row_loop")
+    e.emit(0x7E)
+    e.out_n_a(0x11)
+    emit_lcd_delay()
+    e.emit(0x23)
+    e.djnz("row_loop")
+    e.emit(0x0D)
+    e.jr_nz("col_loop")
+
+    e.label("halt_loop")
+    e.emit(0x00)
+    e.jr("halt_loop")
+
+    e.label("lcd_data")
+    e.emit_bytes(bytes(lcd_bytes))
+
+    code = e.finish()
+    rom[0:len(code)] = code
+    out_path.write_bytes(rom)
+
+
 def main() -> None:
     here = Path(__file__).resolve().parent
     build_basic_test_rom(here / "basic_test.rom")
     build_keypad_test_rom(here / "keypad_test.rom")
     build_halted_test_rom(here / "halted_test.rom")
     build_ocr_test_rom(here / "ocr_test.rom")
+    build_crash_exc_test_rom(here / "crash_exc_test.rom")
+    build_ram_cleared_test_rom(here / "ram_cleared_test.rom")
     build_test_8xp(here / "test_prog.8xp")
     print(f"Generated synthetic test ROMs and test_prog.8xp in {here}")
 

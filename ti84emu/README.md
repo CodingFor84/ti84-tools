@@ -19,7 +19,7 @@ From the repository root:
 ```bash
 cmake --preset default                         # configure with Ninja
 cmake --build --preset default                 # build tilemcore, stb_image_write, and ti84emu
-ctest --preset default --output-on-failure     # run automated synthetic-ROM test suite (12 tests)
+ctest --preset default --output-on-failure     # run automated synthetic-ROM test suite (14 tests)
 cmake --install build --prefix "$HOME/.local"  # install to $HOME/.local/bin/ti84emu
 ```
 
@@ -49,8 +49,9 @@ Actions are **repeatable** and execute in **exact CLI order**, so scripts and de
 | `--load-mode <ram\|link>` | `.8xp` loading mode: `ram` (default; injects `AsmPrgm` payload to `$9D95` `userMem` for headless testing) or `link` (queues raw bytes on virtual GrayLink port). |
 | `--hold-ms <ms>` | Default duration for `--key` / `--keys` taps (default: `50`). |
 | `--auto-wait` | Automatically run `--wait-idle` (up to `5000` ms) after each `--key` tap and after each step in `--keys`. |
-| `--json` | Emit structured JSON output (`{"model":...,"rom":...,"results":[...],"ok":true}`). |
-| `--quiet` | Suppress `libtilemcore` warning messages on `stderr`. |
+| `--allow-crash` | Still print crash warnings to `stderr` and set `"crash":true` in JSON, but exit `0` (`"ok":true`) instead of `3`. |
+| `--json` | Emit structured JSON output (`{"model":...,"rom":...,"results":[...],"crash":false,"ram_reset":false,"ok":true}`). |
+| `--quiet` | Suppress `libtilemcore` warning messages on `stderr` (crash banners always print to `stderr`). |
 | `--list-keys` | List all 50 supported TI-84+ hardware key names and exit. |
 | `--version` | Print version and exit. |
 | `-h`, `--help` | Show CLI help and exit. |
@@ -108,9 +109,20 @@ ti84emu --quiet --rom ti84p.rom \
     { "type": "screen_png", "path": "screen.png", "width": 96, "height": 64, "ok": true },
     { "type": "regs", "AF": "4200", "BC": "1234", "DE": "5678", "HL": "9ABC", "IX": "BEEF", "IY": "CAFE", "PC": "0080", "pages": [0, 1, 65, 64] }
   ],
+  "crash": false,
+  "ram_reset": false,
   "ok": true
 }
 ```
+
+### Crash & RAM-Reset Detection (Exit Code `3`)
+
+`ti84emu` enables `TILEM_Z80_BREAK_EXCEPTIONS | TILEM_Z80_IGNORE_EXCEPTIONS | TILEM_Z80_BREAK_INVALID` on startup so Z80 hardware exceptions (`ram_exec`, `flash_exec`, `flash_write`, `instruction`) and invalid instructions stop immediately **without** resetting the CPU, preserving the crashing `PC`, registers, RAM, and LCD framebuffer for inspection. (`TILEM_Z80_BREAK_UNDOCUMENTED` is intentionally left disabled.)
+
+After execution actions (`--run-cycles`, `--run-ms`, `--wait-idle`, `--key`, `--keys`), `ti84emu` also checks the decoded LCD OCR grid for `"RAM cleared"` (case-insensitive):
+- **Cold-boot guard:** Raw cold boots from `--rom` (with no `--sav` and no `--load` yet) may show `"RAM cleared"` during initial power-on without failing. Once `--sav` or `--load` succeeds, or any earlier step shows a non-blank screen without `"RAM cleared"`, a subsequent `"RAM cleared"` screen is flagged as `ram_reset`.
+- **On crash:** `ti84emu` prints `ti84emu: CRASH DETECTED (<reason>, PC=<XXXX>)` to `stderr` (even with `--quiet`), skips subsequent execution actions (`--run-cycles`, `--run-ms`, `--wait-idle`, `--key`, `--key-down`, `--key-up`, `--keys`), still executes trailing inspection actions (`--regs`, `--screen-text`, `--screen-ocr`, `--screen-pbm`, `--screen-png`, `--mem`, `--search`, `--search-hex`, `--save-state`), and exits **`3`** (distinct from `1` runtime/I/O error and `2` CLI usage error) unless `--allow-crash` is passed.
+- **JSON fields:** Normal runs emit `"crash":false,"ram_reset":false,"ok":true`. Crash runs emit `"crash":true,"crash_reason":"<reason>","crash_pc":"<XXXX>","ram_reset":<true|false>,"ok":false` (or `"ok":true` with `--allow-crash`).
 
 ### Cold-Booting a Fresh TI-84+ ROM
 
