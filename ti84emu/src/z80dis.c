@@ -28,11 +28,41 @@ static int ci_eq(const char *a, const char *b)
     return *a == '\0' && *b == '\0';
 }
 
+static int ci_contains(const char *haystack, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    const char *p;
+    if (nlen == 0) return 1;
+    for (p = haystack; *p; p++) {
+        size_t i = 0;
+        while (p[i] && i < nlen &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static int ci_ends_with(const char *s, const char *suffix)
+{
+    size_t slen = strlen(s);
+    size_t xlen = strlen(suffix);
+    if (slen < xlen) return 0;
+    return ci_eq(s + slen - xlen, suffix);
+}
+
 void ti84_symtab_init(Ti84SymTable *tab)
 {
     tab->items = NULL;
     tab->count = 0;
     tab->cap = 0;
+    tab->flags = NULL;
+    tab->flag_count = 0;
+    tab->flag_cap = 0;
+    tab->flag_groups = NULL;
+    tab->flag_group_count = 0;
+    tab->flag_group_cap = 0;
 }
 
 void ti84_symtab_free(Ti84SymTable *tab)
@@ -43,9 +73,16 @@ void ti84_symtab_free(Ti84SymTable *tab)
         free(tab->items[i].name);
     }
     free(tab->items);
-    tab->items = NULL;
-    tab->count = 0;
-    tab->cap = 0;
+    for (i = 0; i < tab->flag_count; i++) {
+        free(tab->flags[i].group_name);
+        free(tab->flags[i].bit_name);
+    }
+    free(tab->flags);
+    for (i = 0; i < tab->flag_group_count; i++) {
+        free(tab->flag_groups[i].group_name);
+    }
+    free(tab->flag_groups);
+    memset(tab, 0, sizeof(*tab));
 }
 
 static void symtab_add_ex(Ti84SymTable *tab, const char *name, uint16_t addr,
@@ -145,12 +182,81 @@ static int parse_hex_plain(const char *tok, uint32_t *out)
     return 0;
 }
 
+static int is_flag_group_name(const char *name)
+{
+    if (!name || !name[0]) return 0;
+    return ci_contains(name, "flag") || ci_contains(name, "flg") ||
+           ci_eq(name, "newDispF") || ci_eq(name, "numMode") ||
+           ci_eq(name, "fmtOverride");
+}
+
+static void symtab_add_flag_group(Ti84SymTable *tab, int8_t offset, const char *group_name)
+{
+    size_t i;
+    if (!tab || !group_name || !group_name[0]) return;
+    for (i = 0; i < tab->flag_group_count; i++) {
+        if (tab->flag_groups[i].offset == offset &&
+            ci_eq(tab->flag_groups[i].group_name, group_name)) {
+            return;
+        }
+    }
+    if (tab->flag_group_count == tab->flag_group_cap) {
+        size_t ncap = tab->flag_group_cap ? tab->flag_group_cap * 2u : 64u;
+        Ti84FlagGroup *ng = (Ti84FlagGroup *)realloc(tab->flag_groups, ncap * sizeof(Ti84FlagGroup));
+        if (!ng) return;
+        tab->flag_groups = ng;
+        tab->flag_group_cap = ncap;
+    }
+    tab->flag_groups[tab->flag_group_count].offset = offset;
+    tab->flag_groups[tab->flag_group_count].group_name = dup_str(group_name);
+    if (!tab->flag_groups[tab->flag_group_count].group_name) return;
+    tab->flag_group_count++;
+}
+
+static void symtab_add_flag_bit(Ti84SymTable *tab, int8_t offset, uint8_t bit,
+                                const char *group_name, const char *bit_name)
+{
+    size_t i;
+    char *gdup, *bdup;
+    if (!tab || !group_name || !group_name[0] || !bit_name || !bit_name[0] || bit > 7u) return;
+    /* Prefer the first bit name recorded for a given (offset, bit) pair. */
+    for (i = 0; i < tab->flag_count; i++) {
+        if (tab->flags[i].offset == offset && tab->flags[i].bit == bit) {
+            return;
+        }
+    }
+    if (tab->flag_count == tab->flag_cap) {
+        size_t ncap = tab->flag_cap ? tab->flag_cap * 2u : 128u;
+        Ti84FlagBit *nf = (Ti84FlagBit *)realloc(tab->flags, ncap * sizeof(Ti84FlagBit));
+        if (!nf) return;
+        tab->flags = nf;
+        tab->flag_cap = ncap;
+    }
+    gdup = dup_str(group_name);
+    bdup = dup_str(bit_name);
+    if (!gdup || !bdup) {
+        free(gdup);
+        free(bdup);
+        return;
+    }
+    tab->flags[tab->flag_count].offset = offset;
+    tab->flags[tab->flag_count].bit = bit;
+    tab->flags[tab->flag_count].group_name = gdup;
+    tab->flags[tab->flag_count].bit_name = bdup;
+    tab->flag_count++;
+}
+
 int ti84_symtab_load_file(Ti84SymTable *tab, const char *path, char *err, size_t err_cap)
 {
     FILE *fp;
     char line[512];
     int loaded = 0;
     int is_inc_file = has_inc_ext(path);
+    int have_flag_group = 0;
+    int8_t cur_flag_off = 0;
+    char cur_flag_name[64];
+
+    cur_flag_name[0] = '\0';
 
     fp = fopen(path, "r");
     if (!fp) {
@@ -214,6 +320,21 @@ int ti84_symtab_load_file(Ti84SymTable *tab, const char *path, char *err, size_t
                 int allow_rev = is_inc_file ? (is_bc || addr >= 0x8000u) : 1;
                 symtab_add_ex(tab, t1, addr, is_bc, allow_rev, is_inc_file);
                 loaded++;
+
+                /* Track TI-OS (iy + flagGroup) definitions and subsequent bit indices (0..7). */
+                if (is_inc_file) {
+                    if (is_flag_group_name(t1) && addr <= 127u && !is_bc) {
+                        have_flag_group = 1;
+                        cur_flag_off = (int8_t)addr;
+                        snprintf(cur_flag_name, sizeof(cur_flag_name), "%s", t1);
+                        symtab_add_flag_group(tab, cur_flag_off, cur_flag_name);
+                    } else if (have_flag_group && addr <= 7u &&
+                               !ci_ends_with(t1, "mask") && !ci_ends_with(t1, "shift")) {
+                        symtab_add_flag_bit(tab, cur_flag_off, (uint8_t)addr, cur_flag_name, t1);
+                    } else if (addr > 7u) {
+                        have_flag_group = 0;
+                    }
+                }
             }
             continue;
         }
@@ -286,12 +407,46 @@ int ti84_symtab_find_name(const Ti84SymTable *tab, const char *name, uint16_t *o
     return -1;
 }
 
+int ti84_symtab_find_flag(const Ti84SymTable *tab, int8_t offset, uint8_t bit,
+                          const char **out_group, const char **out_bit)
+{
+    size_t i;
+    const char *unique_group = NULL;
+    int group_matches = 0;
+
+    if (!tab || offset < 0 || bit > 7u) return 0;
+
+    /* Exact (offset, bit) match wins first. */
+    for (i = 0; i < tab->flag_count; i++) {
+        if (tab->flags[i].offset == offset && tab->flags[i].bit == bit) {
+            if (out_group) *out_group = tab->flags[i].group_name;
+            if (out_bit) *out_bit = tab->flags[i].bit_name;
+            return 1;
+        }
+    }
+
+    /* Fall back to the flag group name only when it is unique for this offset. */
+    for (i = 0; i < tab->flag_group_count; i++) {
+        if (tab->flag_groups[i].offset == offset) {
+            unique_group = tab->flag_groups[i].group_name;
+            group_matches++;
+        }
+    }
+    if (group_matches == 1 && unique_group) {
+        if (out_group) *out_group = unique_group;
+        if (out_bit) *out_bit = NULL;
+        return 1;
+    }
+    return 0;
+}
+
 /* --- Full Z80 + TI-83+/84+ Disassembler --- */
 
 typedef struct {
     uint16_t pc;
     Ti84ReadByteFn read_byte;
     void *ctx;
+    const Ti84SymTable *syms;
     Ti84DisasmOpts *opts;
     uint8_t raw[6];
     int len;
@@ -323,8 +478,9 @@ static void fmt_disp(char *buf, size_t cap, const char *ixy, int8_t d)
 
 /* Format a 16-bit branch/call or memory/immediate target operand.
  * Records reference metadata in r->opts (when present) for 2-pass auto-labeling
- * and cross-reference collection, and substitutes a resolved label name when
- * r->opts->resolve_label returns one. */
+ * and cross-reference collection, substitutes a resolved local label name when
+ * r->opts->resolve_label returns one, and falls back to TI-OS RAM equates
+ * (>= $8000) for non-branch operands when r->opts->use_ram_equates is enabled. */
 static void fmt_addr_operand(DisReader *r, uint16_t addr, int is_branch, char *buf, size_t cap)
 {
     if (r->opts) {
@@ -335,6 +491,13 @@ static void fmt_addr_operand(DisReader *r, uint16_t addr, int is_branch, char *b
             const char *lbl = r->opts->resolve_label(addr, r->opts->resolve_label_ctx);
             if (lbl && lbl[0]) {
                 snprintf(buf, cap, "%s", lbl);
+                return;
+            }
+        }
+        if (r->opts->use_ram_equates && !is_branch && addr >= 0x8000u && r->syms) {
+            const char *eq = ti84_symtab_find_addr(r->syms, addr, 0);
+            if (eq && eq[0]) {
+                snprintf(buf, cap, "%s", eq);
                 return;
             }
         }
@@ -384,7 +547,11 @@ static int disasm_cb(DisReader *r, const char *ixy, char *out, size_t out_cap,
     uint8_t op;
     int x, y, z;
     int spasm_safe = (r->opts && r->opts->spasm_safe) ? 1 : 0;
-    char target[24];
+    int is_iy = (ixy && strcmp(ixy, "iy") == 0);
+    char target[48];
+    const char *flag_grp = NULL;
+    const char *flag_bit = NULL;
+    int have_flag = 0;
 
     if (ixy) {
         d = (int8_t)rd8(r);
@@ -398,6 +565,11 @@ static int disasm_cb(DisReader *r, const char *ixy, char *out, size_t out_cap,
     x = (op >> 6) & 3;
     y = (op >> 3) & 7;
     z = op & 7;
+
+    /* Symbolic TI-OS (iy + flagGroup) / bit-name decoding for bit/res/set on IY. */
+    if (is_iy && d >= 0 && r->syms && (x == 1 || (x >= 2 && z == 6))) {
+        have_flag = ti84_symtab_find_flag(r->syms, d, (uint8_t)y, &flag_grp, &flag_bit);
+    }
 
     if (x == 0) {
         if (ixy && z != 6) {
@@ -416,7 +588,15 @@ static int disasm_cb(DisReader *r, const char *ixy, char *out, size_t out_cap,
             snprintf(out, out_cap, "%s %s", kRot[y], target);
         }
     } else if (x == 1) {
-        snprintf(out, out_cap, "bit %d,%s", y, target);
+        if (have_flag) {
+            if (flag_bit) {
+                snprintf(out, out_cap, "bit %s,(iy+%s)", flag_bit, flag_grp);
+            } else {
+                snprintf(out, out_cap, "bit %d,(iy+%s)", y, flag_grp);
+            }
+        } else {
+            snprintf(out, out_cap, "bit %d,%s", y, target);
+        }
     } else if (x == 2) {
         if (ixy && z != 6) {
             if (spasm_safe) {
@@ -429,6 +609,12 @@ static int disasm_cb(DisReader *r, const char *ixy, char *out, size_t out_cap,
                 }
             } else {
                 snprintf(out, out_cap, "res %d,%s,%s", y, target, kReg8[z]);
+            }
+        } else if (have_flag) {
+            if (flag_bit) {
+                snprintf(out, out_cap, "res %s,(iy+%s)", flag_bit, flag_grp);
+            } else {
+                snprintf(out, out_cap, "res %d,(iy+%s)", y, flag_grp);
             }
         } else {
             snprintf(out, out_cap, "res %d,%s", y, target);
@@ -445,6 +631,12 @@ static int disasm_cb(DisReader *r, const char *ixy, char *out, size_t out_cap,
                 }
             } else {
                 snprintf(out, out_cap, "set %d,%s,%s", y, target, kReg8[z]);
+            }
+        } else if (have_flag) {
+            if (flag_bit) {
+                snprintf(out, out_cap, "set %s,(iy+%s)", flag_bit, flag_grp);
+            } else {
+                snprintf(out, out_cap, "set %d,(iy+%s)", y, flag_grp);
             }
         } else {
             snprintf(out, out_cap, "set %d,%s", y, target);
@@ -558,6 +750,7 @@ int ti84_z80_disasm_ex(uint16_t pc,
     r.pc = pc;
     r.read_byte = read_byte;
     r.ctx = ctx;
+    r.syms = syms;
     r.opts = opts;
 
     if (opts) {

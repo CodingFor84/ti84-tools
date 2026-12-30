@@ -17,9 +17,27 @@ typedef struct {
 } Ti84Symbol;
 
 typedef struct {
+    int8_t offset;         /* byte displacement in (iy + offset) */
+    uint8_t bit;           /* bit index 0..7 */
+    char *group_name;      /* e.g. "textFlags" */
+    char *bit_name;        /* e.g. "textInverse" */
+} Ti84FlagBit;
+
+typedef struct {
+    int8_t offset;         /* byte displacement in (iy + offset) */
+    char *group_name;      /* e.g. "asm_Flag1" */
+} Ti84FlagGroup;
+
+typedef struct {
     Ti84Symbol *items;
     size_t count;
     size_t cap;
+    Ti84FlagBit *flags;
+    size_t flag_count;
+    size_t flag_cap;
+    Ti84FlagGroup *flag_groups;
+    size_t flag_group_count;
+    size_t flag_group_cap;
 } Ti84SymTable;
 
 void ti84_symtab_init(Ti84SymTable *tab);
@@ -45,6 +63,12 @@ int ti84_symtab_is_inc_name(const Ti84SymTable *tab, const char *name);
 /* Lookup symbol name (case-insensitive) -> address. Returns 0 on match, -1 if not found. */
 int ti84_symtab_find_name(const Ti84SymTable *tab, const char *name, uint16_t *out_addr);
 
+/* Lookup TI-OS (iy + offset) flag group and bit name loaded from a .inc file.
+ * Returns 1 if an exact (offset, bit) entry or a unique group for `offset` exists;
+ * sets *out_group (always non-NULL on return 1) and *out_bit (may be NULL). */
+int ti84_symtab_find_flag(const Ti84SymTable *tab, int8_t offset, uint8_t bit,
+                          const char **out_group, const char **out_bit);
+
 /* Byte-reader callback for disassembling from live Z80 memory, Flash pages, or buffers. */
 typedef uint8_t (*Ti84ReadByteFn)(uint16_t addr, void *ctx);
 
@@ -52,6 +76,7 @@ typedef uint8_t (*Ti84ReadByteFn)(uint16_t addr, void *ctx);
 typedef struct {
     int ti_macros;            /* 1: expand rst 28h / call 0050h into bcall/bjump */
     int spasm_safe;           /* 1: emit .db for undocumented opcodes rejected by spasm-ng */
+    int use_ram_equates;      /* 1: substitute TI-OS RAM equates (>= $8000) when no local label owns addr */
     /* Optional callback mapping a 16-bit target address to a label name.
      * When non-NULL and returning a non-empty string, replaces $XXXX in operands. */
     const char *(*resolve_label)(uint16_t addr, void *ctx);

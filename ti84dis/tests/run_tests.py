@@ -360,7 +360,193 @@ def main() -> int:
             )
         print("[PASS] Test 9: --rom --page 1 --spasm defines label referenced across bcall banner")
 
-    print("All 9 ti84dis tests PASSED.")
+        # 10. Symbolic (iy + flag) decoding and TI-OS RAM equate substitution
+        tios_inc = os.path.join(tmp, "tios_flags.inc")
+        with open(tios_inc, "w", encoding="utf-8") as f:
+            f.write(
+                "_PutS .equ 450Ah\n"
+                "_JForceCmdNoChar .equ 4027h\n"
+                "curRow .equ 844Bh\n"
+                "curCol .equ 844Ch\n"
+                "OP1 .equ 8478h\n"
+                "SMALL_CONST .equ 0005h\n"
+                "textFlags .equ 5\n"
+                "textEraseBelow .equ 1\n"
+                "textInverse .equ 3\n"
+                "asm_Flag1 .equ 33\n"
+            )
+        flag_bin = os.path.join(tmp, "flags_ram.bin")
+        # 9D95: FD CB 05 5E    bit textInverse,(iy+textFlags)
+        # 9D99: FD CB 21 8E    res 1,(iy+asm_Flag1)
+        # 9D9D: FD CB FD D6    set 2,(iy-$03)
+        # 9DA1: 3A 4B 84       ld a,(curRow)
+        # 9DA4: 32 4C 84       ld (curCol),a
+        # 9DA7: 21 78 84       ld hl,OP1
+        # 9DAA: 21 05 00       ld hl,$0005   (must NOT become SMALL_CONST)
+        # 9DAD: C9             ret
+        flag_code = bytes([
+            0xFD, 0xCB, 0x05, 0x5E,
+            0xFD, 0xCB, 0x21, 0x8E,
+            0xFD, 0xCB, 0xFD, 0xD6,
+            0x3A, 0x4B, 0x84,
+            0x32, 0x4C, 0x84,
+            0x21, 0x78, 0x84,
+            0x21, 0x05, 0x00,
+            0xC9,
+        ])
+        with open(flag_bin, "wb") as f:
+            f.write(flag_code)
+
+        r_fl = run_dis(dis, [flag_bin, "--spasm", "--inc", tios_inc, "--org", "9D95"])
+        assert r_fl.returncode == 0, r_fl.stderr
+        assert "bit textInverse,(iy+textFlags)" in r_fl.stdout, r_fl.stdout
+        assert "res 1,(iy+asm_Flag1)" in r_fl.stdout, r_fl.stdout
+        assert "set 2,(iy-$03)" in r_fl.stdout, r_fl.stdout
+        assert "ld a,(curRow)" in r_fl.stdout, r_fl.stdout
+        assert "ld (curCol),a" in r_fl.stdout, r_fl.stdout
+        assert "ld hl,OP1" in r_fl.stdout, r_fl.stdout
+        assert "SMALL_CONST" not in r_fl.stdout, r_fl.stdout
+        if spasm:
+            fl_asm = os.path.join(tmp, "flags_ram.asm")
+            fl_re = os.path.join(tmp, "flags_ram_re.bin")
+            with open(fl_asm, "w", encoding="utf-8") as f:
+                f.write(r_fl.stdout)
+            ra = subprocess.run([spasm, fl_asm, fl_re], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            assert ra.returncode == 0 and "error " not in ra.stdout.lower(), ra.stdout
+            with open(fl_re, "rb") as f:
+                assert f.read() == flag_code
+        print("[PASS] Test 10: (iy+flag) symbolic decoding & TI-OS RAM equate substitution")
+
+        # 11. .blk control file (code/byte/word/ptr/text) + error handling
+        blk_bin = os.path.join(tmp, "blk_demo.bin")
+        # 9D95: C9                   ret (code)
+        # 9D96: AA BB                byte
+        # 9D98: 34 12                word ($1234)
+        # 9D9A: 95 9D                ptr -> L_9D95
+        # 9D9C: 'H' 'i' '"' '\\' 00  text (quote + backslash split safely)
+        blk_code = bytes([
+            0xC9,
+            0xAA, 0xBB,
+            0x34, 0x12,
+            0x95, 0x9D,
+            ord("H"), ord("i"), ord('"'), ord("\\"), 0x00,
+        ])
+        with open(blk_bin, "wb") as f:
+            f.write(blk_code)
+        blk_path = os.path.join(tmp, "demo.blk")
+        with open(blk_path, "w", encoding="utf-8") as f:
+            f.write(
+                "; inclusive hex ranges\n"
+                "code 9D95 9D95\n"
+                "# byte/word/ptr/text\n"
+                "byte 9D96 9D97\n"
+                "word 9D98 9D99\n"
+                "ptr  9D9A 9D9B\n"
+                "text 9D9C 9DA0\n"
+            )
+        r_blk = run_dis(dis, [blk_bin, "--spasm", "--cfg", "--blk", blk_path, "--org", "9D95"])
+        assert r_blk.returncode == 0, r_blk.stderr
+        assert "L_9D95:" in r_blk.stdout, r_blk.stdout
+        assert ".db $AA,$BB" in r_blk.stdout, r_blk.stdout
+        assert ".dw $1234" in r_blk.stdout, r_blk.stdout
+        assert ".dw L_9D95" in r_blk.stdout, r_blk.stdout
+        assert '"Hi",$22,$5C,$00' in r_blk.stdout, r_blk.stdout
+        if spasm:
+            b_asm = os.path.join(tmp, "blk_demo.asm")
+            b_re = os.path.join(tmp, "blk_demo_re.bin")
+            with open(b_asm, "w", encoding="utf-8") as f:
+                f.write(r_blk.stdout)
+            ra = subprocess.run([spasm, b_asm, b_re], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            assert ra.returncode == 0 and "error " not in ra.stdout.lower(), ra.stdout
+            with open(b_re, "rb") as f:
+                assert f.read() == blk_code
+
+        # Error handling: bad directive & start > end
+        bad_blk = os.path.join(tmp, "bad.blk")
+        with open(bad_blk, "w", encoding="utf-8") as f:
+            f.write("bogus 9D95 9D96\n")
+        assert run_dis(dis, [blk_bin, "--blk", bad_blk]).returncode != 0
+        with open(bad_blk, "w", encoding="utf-8") as f:
+            f.write("byte 9D99 9D95\n")
+        assert run_dis(dis, [blk_bin, "--blk", bad_blk]).returncode != 0
+        print("[PASS] Test 11: .blk control file directives, round-trip, and error handling")
+
+        # 12. .8xk Flash App header TLV framing + $4000 ref safety + --cfg round-trip
+        hdr = bytearray()
+        hdr += bytes([0x80, 0x0F, 0x00, 0x00, 0x00, 0x40])  # master field
+        hdr += bytes([0x80, 0x12, 0x01, 0x04])              # signing key ID
+        hdr += bytes([0x80, 0x21, 0x01])                    # revision 1
+        hdr += bytes([0x80, 0x31, 0x02])                    # build 2
+        hdr += bytes([0x80, 0x48]) + b"TestApp "            # app name
+        hdr += bytes([0x80, 0x81, 0x01])                    # page count 1
+        hdr += bytes([0x80, 0x7F])                          # header end
+        hdr += b"\x00" * (0x40 - len(hdr))                  # pad to $4040
+        # $4040: ld hl,$4000 (ref inside header must NOT emit L_4000!)
+        # $4043: jp $4046
+        # $4046: ret
+        app_body = bytes([0x21, 0x00, 0x40, 0xC3, 0x46, 0x40, 0xC9])
+        app_page0 = bytes(hdr) + app_body
+        app_8xk = os.path.join(tmp, "TestApp.8xk")
+        with open(app_8xk, "wb") as f:
+            f.write(make_8xk(app_page0))
+        r_xk = run_dis(dis, [app_8xk, "--spasm", "--cfg"])
+        assert r_xk.returncode == 0, r_xk.stderr
+        assert "Flash App Header" in r_xk.stdout, r_xk.stdout
+        assert 'app name: "TestApp "' in r_xk.stdout, r_xk.stdout
+        assert "header end ($80 $7F)" in r_xk.stdout, r_xk.stdout
+        assert "ld hl,$4000" in r_xk.stdout and "L_4000" not in r_xk.stdout, r_xk.stdout
+        if spasm:
+            xk_asm = os.path.join(tmp, "testapp.asm")
+            xk_re = os.path.join(tmp, "testapp_re.bin")
+            with open(xk_asm, "w", encoding="utf-8") as f:
+                f.write(r_xk.stdout)
+            ra = subprocess.run([spasm, xk_asm, xk_re], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            assert ra.returncode == 0 and "error " not in ra.stdout.lower(), ra.stdout
+            with open(xk_re, "rb") as f:
+                assert f.read() == app_page0
+        print("[PASS] Test 12: .8xk header TLV framing, $4000 ref safety, and --cfg round-trip")
+
+        # 13. --cfg recursive-descent separation, conservative ASCII strings, & Ion stub framing
+        # 9D95: AF             xor a
+        # 9D96: 30 06          jr nc,+6 -> $9D9E (Ion stub skips 6 bytes $9D98..$9D9D)
+        # 9D98: "Ion!" + 00 00 (6 stub description bytes)
+        # 9D9E: 21 A6 9D       ld hl,$9DA6 (points to "Hello\0")
+        # 9DA1: EF 0A 45       bcall(_PutS) (must fall through!)
+        # 9DA4: C9             ret (must stop fall-through!)
+        # 9DA5: 99             unreached single byte (must emit .db $99)
+        # 9DA6: "Hello\0"      null-terminated ASCII >= 4 chars
+        # 9DAC: "Hi!\0"        too short (< 4 chars -> .db hex)
+        cfg_code = bytes([
+            0xAF, 0x30, 0x06,
+            ord("I"), ord("o"), ord("n"), ord("!"), 0x00, 0x00,
+            0x21, 0xA6, 0x9D,
+            0xEF, 0x0A, 0x45,
+            0xC9,
+            0x99,
+            ord("H"), ord("e"), ord("l"), ord("l"), ord("o"), 0x00,
+            ord("H"), ord("i"), ord("!"), 0x00,
+        ])
+        cfg_8xp = os.path.join(tmp, "IONTEST.8xp")
+        with open(cfg_8xp, "wb") as f:
+            f.write(make_8xp("IONTEST", b"\xBB\x6D" + cfg_code))
+        r_cfg = run_dis(dis, [cfg_8xp, "--spasm", "--cfg", "--inc", tios_inc])
+        assert r_cfg.returncode == 0, r_cfg.stderr
+        assert "bcall(_PutS)" in r_cfg.stdout, r_cfg.stdout
+        assert "ret" in r_cfg.stdout, r_cfg.stdout
+        assert '"Hello",$00' in r_cfg.stdout, r_cfg.stdout
+        assert '"Hi!"' not in r_cfg.stdout, f"Short string should stay .db hex:\n{r_cfg.stdout}"
+        if spasm:
+            c_asm = os.path.join(tmp, "iontest.asm")
+            c_re = os.path.join(tmp, "iontest_re.bin")
+            with open(c_asm, "w", encoding="utf-8") as f:
+                f.write(r_cfg.stdout)
+            ra = subprocess.run([spasm, c_asm, c_re], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            assert ra.returncode == 0 and "error " not in ra.stdout.lower(), ra.stdout
+            with open(c_re, "rb") as f:
+                assert f.read() == cfg_code
+        print("[PASS] Test 13: --cfg CFG tracing, ASCII string threshold, Ion stub, & round-trip")
+
+    print("All 13 ti84dis tests PASSED.")
     return 0
 
 
