@@ -721,7 +721,7 @@ def main() -> int:
         assert "pc_page" in regs and "pc_insn" in regs and regs["pc_insn"], regs
         print("  OK: --sym, --disasm, --disasm-page, --stack, and --regs pc_insn verified")
 
-        print("[17/19] Testing --trace circular ring buffer & --dump-trace...")
+        print("[17/19] Testing --trace circular ring buffer, --dump-trace & crash auto-dump...")
         trace_res = run_emu(
             emu,
             [
@@ -739,11 +739,47 @@ def main() -> int:
         tr = [r for r in trace_doc["results"] if r.get("type") == "trace"][0]
         assert tr["count"] == 5 and tr["total_steps"] >= 8, tr
         assert all("pc" in e and "insn" in e and "page" in e for e in tr["entries"]), tr
-        print("  OK: --trace ring buffer wrapped cleanly and --dump-trace returned last 5 instructions")
 
-        print("[18/19] Testing --break-log non-stopping hit logger & symbolic --break / --mem...")
-        # Build a tiny 1 MiB TI-84+ ROM that loops at $0003 (NOP; JR -3) after LD SP,$C000
-        # TI-84+ boots on page 0x3F at PC=$0000 (mirroring on page 0x00 too).
+        # Crash auto-dump: --trace automatically emits trace on crash (rc=3)
+        crash_trace_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(crash_exc_rom),
+                "--trace", "16",
+                "--run-cycles", "50000",
+                "--json",
+            ],
+            check=False,
+        )
+        assert crash_trace_res.returncode == 3, crash_trace_res.returncode
+        ct_doc = json.loads(crash_trace_res.stdout)
+        assert ct_doc["crash"] is True and ct_doc["ok"] is False, ct_doc
+        ct_traces = [r for r in ct_doc["results"] if r.get("type") == "trace"]
+        assert len(ct_traces) == 1 and ct_traces[0]["count"] >= 1, ct_doc
+
+        # Crash + explicit trailing --dump-trace must NOT duplicate the trace block
+        crash_dedup_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(crash_exc_rom),
+                "--trace", "16",
+                "--run-cycles", "50000",
+                "--dump-trace", "3",
+                "--json",
+            ],
+            check=False,
+        )
+        assert crash_dedup_res.returncode == 3, crash_dedup_res.returncode
+        cd_doc = json.loads(crash_dedup_res.stdout)
+        cd_traces = [r for r in cd_doc["results"] if r.get("type") == "trace"]
+        assert len(cd_traces) == 1 and cd_traces[0]["count"] == 3, cd_doc
+        print("  OK: --trace wrap-around, --dump-trace, crash auto-dump, and deduplication verified")
+
+        print("[18/19] Testing --break-log, --clear-breaks, symbolic --break / --mem & error cases...")
+        # Build a tiny 1 MiB TI-84+ ROM that loops at $8003 (NOP; JR -3) after LD SP,$C000
+        # TI-84+ boots on page 0x3F mapped at $8000 (mirroring on page 0x00 too).
         loop_rom = tmp / "loop.rom"
         lbytes = bytearray(1024 * 1024)
         loop_code = bytes([0x31, 0x00, 0xC0, 0x00, 0x18, 0xFD])
@@ -770,7 +806,52 @@ def main() -> int:
         assert all(h["pc"] == "8003" and h.get("sym") == "LoopEntry" for h in bl["hits"]), bl
         mem = [r for r in bl_doc["results"] if r.get("type") == "mem"][0]
         assert mem["addr"] == "0000" and mem["hex"] == "3100C00018FD", mem
-        print("  OK: --break-log logged 4 hits without stopping; symbolic --mem verified")
+
+        # Symbolic --break halts at LoopEntry ($8003)
+        sb_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(loop_rom),
+                "--sym", str(sym_file),
+                "--break", "LoopEntry",
+                "--run-cycles", "300",
+                "--json",
+            ],
+        )
+        sb_doc = json.loads(sb_res.stdout)
+        sb_run = [r for r in sb_doc["results"] if r.get("type") == "run"][0]
+        assert sb_run["stop"] == "breakpoint" and sb_run["PC"] == "8003", sb_run
+
+        # --clear-breaks removes --break-log without disabling --trace
+        cb_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(loop_rom),
+                "--sym", str(sym_file),
+                "--trace", "8",
+                "--break-log", "LoopEntry:4",
+                "--clear-breaks",
+                "--run-cycles", "100",
+                "--dump-trace", "4",
+                "--json",
+            ],
+        )
+        cb_doc = json.loads(cb_res.stdout)
+        cb_bl = [r for r in cb_doc["results"] if r.get("type") == "break_log"][0]
+        cb_tr = [r for r in cb_doc["results"] if r.get("type") == "trace"][0]
+        assert cb_bl["count"] == 0 and cb_bl["total_hits"] == 0, cb_bl
+        assert cb_tr["count"] == 4 and cb_tr["total_steps"] >= 4, cb_tr
+
+        # Invalid --break-log max_hits exits 2 with valid JSON
+        bad_bl = run_emu(
+            emu,
+            ["--quiet", "--rom", str(loop_rom), "--break-log", "8003:0", "--json"],
+            check=False,
+        )
+        assert bad_bl.returncode == 2 and json.loads(bad_bl.stdout)["ok"] is False, bad_bl.stdout
+        print("  OK: --break-log, symbolic --break, --clear-breaks, and invalid --break-log verified")
 
         print("[19/19] Testing ordered --load-mode switching...")
         lm_res = run_emu(

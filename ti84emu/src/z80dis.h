@@ -30,8 +30,8 @@ void ti84_symtab_add(Ti84SymTable *tab, const char *name, uint16_t addr, int is_
 int ti84_symtab_load_file(Ti84SymTable *tab, const char *path, char *err, size_t err_cap);
 
 /* Lookup exact address -> symbol name (returns NULL if not found).
- * If want_bcall != 0, matches TI-OS bcall symbols (leading '_');
- * otherwise prefers non-bcall symbols (labels/RAM equates) and falls back to any. */
+ * If want_bcall != 0, matches only TI-OS bcall symbols (leading '_');
+ * otherwise matches only non-bcall symbols (labels/RAM equates). */
 const char *ti84_symtab_find_addr(const Ti84SymTable *tab, uint16_t addr, int want_bcall);
 
 /* Lookup symbol name (case-insensitive) -> address. Returns 0 on match, -1 if not found. */

@@ -254,7 +254,12 @@ static void parse_rom_bcall_table(const uint8_t *rom, size_t rom_len,
             }
             /* Unified TI-84+/SE OSes use 7-bit SE page numbers (e.g. $78 -> $38 on 1 MiB 84+). */
             {
-                uint8_t phys_page = (uint8_t)(tp & (num_pages - 1u));
+                uint8_t phys_page = tp;
+                if ((num_pages & (num_pages - 1u)) == 0) {
+                    phys_page = (uint8_t)(tp & (num_pages - 1u));
+                } else if (tp >= num_pages) {
+                    continue;
+                }
                 const char *name = syms ? ti84_symtab_find_addr(syms, id, 1) : NULL;
                 bcall_table_add(bt, id, a, phys_page, name);
             }
