@@ -631,7 +631,64 @@ def main() -> int:
         assert sav_rc_doc["crash_reason"] == "ram_reset" and sav_rc_doc["ok"] is False, sav_rc_doc
         print("  OK: cold-boot allowed (rc=0); --load & --sav 'RAM cleared' flagged (rc=3, ram_reset=true)")
 
-    print("ALL 14 TESTS PASSED!")
+        print("[15/15] Testing .8xk Flash App Intel HEX parsing & direct-Flash installation...")
+        # Build a valid single-page TI-83+/84+ .8xk file with a recognizable header at $4000.
+        app_payload = bytearray(b"\x80\x0F\x00\x00\x00\x20\x80\x48TESTAPP \x80\x81\x01\x80\x12\x01\x04")
+        app_payload += b"\xC9" * (32 - len(app_payload))  # pad to 32 bytes
+
+        def ihex_rec(addr: int, rtype: int, data: bytes) -> str:
+            raw = bytes([len(data), (addr >> 8) & 0xFF, addr & 0xFF, rtype]) + data
+            csum = (-sum(raw)) & 0xFF
+            return ":" + raw.hex().upper() + f"{csum:02X}\r\n"
+
+        ihex = (
+            ihex_rec(0, 2, b"\x00\x00")
+            + ihex_rec(0x4000, 0, bytes(app_payload[:16]))
+            + ihex_rec(0x4010, 0, bytes(app_payload[16:32]))
+            + ihex_rec(0, 1, b"")
+        ).encode("ascii")
+
+        tifl_hdr = bytearray(78)
+        tifl_hdr[0:8] = b"**TIFL**"
+        tifl_hdr[8] = 1   # major
+        tifl_hdr[9] = 0   # minor
+        tifl_hdr[10] = 1  # flags (binary/hex)
+        tifl_hdr[11] = 0x88  # object type
+        tifl_hdr[16] = 0x08  # name length
+        tifl_hdr[17:25] = b"TESTAPP "
+        tifl_hdr[48] = 0x73  # device type (TI-83+/84+)
+        tifl_hdr[49] = 0x24  # data type (Flash App)
+        struct.pack_into("<I", tifl_hdr, 74, len(ihex))
+        test_8xk = tmp / "test_app.8xk"
+        test_8xk.write_bytes(bytes(tifl_hdr) + ihex)
+
+        # Ensure basic_test.rom has erased (0xFF) Flash App page 0x29 so direct install lands there.
+        app_rom = tmp / "app_test.rom"
+        rom_bytes = bytearray(basic_rom.read_bytes())
+        rom_bytes[0x29 * 0x4000 : 0x2A * 0x4000] = b"\xFF" * 0x4000
+        app_rom.write_bytes(bytes(rom_bytes))
+
+        load_8xk_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(app_rom),
+                "--load", str(test_8xk),
+                "--search", "TESTAPP ",
+                "--json",
+            ],
+        )
+        load_8xk_doc = json.loads(load_8xk_res.stdout)
+        assert load_8xk_doc["ok"] is True, load_8xk_doc
+        load_entry = [r for r in load_8xk_doc["results"] if r.get("type") == "load"][0]
+        assert load_entry["format"] == "8xk", load_entry
+        assert load_entry["var_name"] == "TESTAPP ", load_entry
+        find_entry = [r for r in load_8xk_doc["results"] if r.get("type") == "search"][0]
+        assert len(find_entry["matches"]) >= 1, find_entry
+        assert any(m["kind"] == "flash" and m["page"] == "29" and m["offset"] == "0008" for m in find_entry["matches"]), find_entry
+        print("  OK: .8xk Intel HEX decoded and installed into Flash App page 0x29 @ $4000")
+
+    print("ALL 15 TESTS PASSED!")
     return 0
 
 

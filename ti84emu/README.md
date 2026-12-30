@@ -46,7 +46,7 @@ Actions are **repeatable** and execute in **exact CLI order**, so scripts and de
 | `--rom <path>` | TI-84+ `.rom` image (required unless `--list-keys` / `--help` / `--version`). |
 | `--sav <path>` | Optional TilEm `.sav` state file. |
 | `--model <id\|name>` | Calculator model: `ti84p` (default, `'4'`), `ti84pse` (`'z'`), `ti83p` (`'p'`), `ti83pse` (`'s'`), `ti83` (`'3'`). |
-| `--load-mode <ram\|link>` | `.8xp` loading mode: `ram` (default; injects `AsmPrgm` payload to `$9D95` `userMem` for headless testing) or `link` (queues raw bytes on virtual GrayLink port). |
+| `--load-mode <ram\|link>` | Loading mode: `ram` (default; injects `.8xp` `AsmPrgm` payload to `$9D95`, or decodes `.8xk` Intel HEX pages directly into descending free Flash App pages) or `link` (transfers via TI-83+/84+ Silent Link on the virtual GrayLink port). |
 | `--hold-ms <ms>` | Default duration for `--key` / `--keys` taps (default: `50`). |
 | `--auto-wait` | Automatically run `--wait-idle` (up to `5000` ms) after each `--key` tap and after each step in `--keys`. |
 | `--allow-crash` | Still print crash warnings to `stderr` and set `"crash":true` in JSON, but exit `0` (`"ok":true`) instead of `3`. |
@@ -138,9 +138,9 @@ ti84emu --quiet --rom ti84plus.rom --auto-wait \
 
 - **Endianness trap (`WORDS_BIGENDIAN`):** TilEm2's `emu/tilem.h` checks `#ifdef WORDS_BIGENDIAN` (not `#if WORDS_BIGENDIAN`). `src/config.h` explicitly uses `#undef WORDS_BIGENDIAN` for little-endian hosts (Linux, macOS, Windows).
 - **`textShadow` address:** On the TI-83+ / TI-84+, `textShadow` is at **`$8508`–`$8587`** (128 bytes = 16×8 characters), not `$86E8`.
-- **Two `.8xp` load modes:**
-  - `--load-mode ram` (default) strips the `BB 6D` (`AsmPrgm`) token and writes the payload directly to `$9D95` (`userMem`) for fast headless unit tests without requiring a full TI-OS link receive loop.
-  - `--load-mode link` queues bytes through TilEm2's virtual GrayLink port (`tilem_linkport_graylink_send_byte`) for OS-level link transfer testing.
+- **Two `.8xp` / `.8xk` load modes:**
+  - `--load-mode ram` (default) strips the `BB 6D` (`AsmPrgm`) token from `.8xp` files and writes the payload directly to `$9D95` (`userMem`), or decodes `.8xk` Intel HEX pages directly into the calculator's descending free Flash App pages (starting at page `0x29` on 1 MiB TI-84+, `0x69` on 2 MiB SE, `0x15` on 512 KiB TI-83+) for fast headless testing.
+  - `--load-mode link` transfers `.8xp` or `.8xk` files over TilEm2's virtual GrayLink port (`tilem_linkport_graylink_send_byte`) using TI-83+/84+ Silent Link for OS-level transfer testing (note: `.8xk` link installs require a ROM with an intact certificate page `0x3E`).
 - **Automated tests without proprietary ROMs:** `tests/gen_test_roms.py` generates tiny, completely open-source synthetic 1 MiB TI-84+ Z80 test ROMs (including a boot trampoline on Flash page `0x3F`) and a synthetic `.8xp` program. No proprietary TI ROMs are committed.
 
 ## License & Attribution

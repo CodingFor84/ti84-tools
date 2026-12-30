@@ -4,31 +4,31 @@ This directory holds examples, `ti83plus.inc`, and smoke tests for assembling mo
 
 ## What gets installed
 
-- **`spasm`** (`$HOME/.local/bin/spasm`): built from [alberthdev/spasm-ng](https://github.com/alberthdev/spasm-ng) with `NO_APPSIGN=1` (no OpenSSL/GMP build deps needed).
-- **`rabbitsign`**: signs `.8xk` Flash apps using the built-in `0104` freeware key.
+- **`spasm`** (`$HOME/.local/bin/spasm`): built from [alberthdev/spasm-ng](https://github.com/alberthdev/spasm-ng). Building with `libgmp-dev` and `libssl-dev` (default `make`, without `NO_APPSIGN=1`) enables **built-in `0104` freeware Flash App signing** directly (`spasm myapp.asm myapp.8xk`).
+- **`rabbitsign`**: optional standalone `.8xk` signer/verifier. *(Note: Debian/Ubuntu's `rabbitsign` `+dmca1` package strips the `0104` key files, so prefer `spasm-ng` with built-in signing on Linux.)*
 
 ## Install steps
 
-### 1. Install `rabbitsign` and build tools
+### 1. Install build dependencies (and optional `rabbitsign`)
 
 On Debian or Ubuntu Linux:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential rabbitsign
+sudo apt-get install -y build-essential libgmp-dev libssl-dev rabbitsign
 rabbitsign --version
 ```
 
-On macOS or Windows, install a C/C++ toolchain (`xcode-select --install` on macOS, or MSVC/MSYS2 on Windows) and build or install `rabbitsign` from your package manager or source.
+On macOS or Windows, install a C/C++ toolchain (`xcode-select --install` on macOS, or MSVC/MSYS2 on Windows) plus GMP and OpenSSL (or pass `NO_APPSIGN=1` if you only assemble `.8xp` programs).
 
 ### 2. Build and install `spasm-ng`
 
-Clone into a writable local directory and build with `NO_APPSIGN=1`:
+Clone into a writable local directory and build with native `.8xk` signing enabled:
 
 ```bash
 git clone --depth 1 https://github.com/alberthdev/spasm-ng.git build-spasm-ng
 cd build-spasm-ng
-make NO_APPSIGN=1 -j"$(nproc)"
+make -j"$(nproc)"
 mkdir -p "$HOME/.local/bin"
 cp spasm "$HOME/.local/bin/spasm"
 chmod +x "$HOME/.local/bin/spasm"
@@ -70,10 +70,16 @@ Minimal standalone examples (like `examples/hello.asm`) also work with inline nu
 
 ## Signing a Flash app (`.8xk`)
 
-Because `spasm` is built with `NO_APPSIGN=1`, delegate Flash app signing to `rabbitsign`:
+When `spasm` is built with `libgmp-dev` and `libssl-dev` (recommended), it signs `.8xk` Flash apps directly using its built-in `0104` freeware key:
 
 ```bash
-rabbitsign -g myapp.hex   # sign into .8xk using built-in 0104 freeware key
+spasm -I z80-toolchain/inc myapp.asm myapp.8xk
+```
+
+If you built `spasm` with `NO_APPSIGN=1` and have an upstream `rabbitsign` build with `0104.key` installed (note that Debian's `+dmca1` package omits it), you can sign Intel HEX output with:
+
+```bash
+rabbitsign -g myapp.hex   # sign into .8xk using 0104 freeware key
 rabbitsign -c myapp.8xk   # verify an existing signature (exit 0 = valid)
 ```
 

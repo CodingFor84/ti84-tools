@@ -59,6 +59,7 @@ static void write_mem_raw(TilemCalc *calc, dword laddr, const byte *data, size_t
 #define LINK_CALC_MID_83 0x83u
 #define LINK_CALC_MID_8P 0x73u
 
+#define LINK_CMD_VAR     0x06u
 #define LINK_CMD_CTS     0x09u
 #define LINK_CMD_DATA    0x15u
 #define LINK_CMD_EXIT    0x36u
@@ -82,21 +83,7 @@ typedef struct {
     size_t payload_len;
 } Ti83fEntry;
 
-static int queue_graylink_bytes(TilemCalc *calc, const byte *data, size_t len)
-{
-    size_t i;
-    calc->linkport.linkemu = TILEM_LINK_EMULATOR_GRAY;
-    for (i = 0; i < len; i++) {
-        if (!tilem_linkport_graylink_ready(calc)) {
-            int remaining = 0;
-            tilem_z80_run(calc, 50000, &remaining);
-        }
-        if (tilem_linkport_graylink_send_byte(calc, data[i]) != 0) {
-            return -1;
-        }
-    }
-    return 0;
-}
+
 
 static int link_send_byte(TilemCalc *calc, byte b, char *err, size_t err_cap)
 {
@@ -389,6 +376,318 @@ static int link_send_8xp(TilemCalc *calc, const Ti83fEntry *entry,
     }
     /* Note: TI-84+ OS 2.55MP exits its Silent-Link receive loop immediately
      * upon receiving EOT (0x92) without sending a trailing ACK (0x56). */
+    return 0;
+}
+
+#define TI84_FLASH_PAGE_SIZE 0x4000u
+#define TI84_FLASH_MAX_PAGES 16u
+#define TI84_FLASH_CHUNK     0x80u
+#define TI84_TYPE_FLASH_APP  0x24u
+
+static int hex_nibble(byte c)
+{
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    return -1;
+}
+
+static int parse_hex_byte(const byte *p, byte *out)
+{
+    int hi = hex_nibble(p[0]);
+    int lo = hex_nibble(p[1]);
+    if (hi < 0 || lo < 0) return -1;
+    *out = (byte)((hi << 4) | lo);
+    return 0;
+}
+
+typedef struct {
+    byte *pages[TI84_FLASH_MAX_PAGES];
+    size_t page_used[TI84_FLASH_MAX_PAGES];
+    unsigned int num_pages;
+} FlashAppImage;
+
+static void free_flash_app_image(FlashAppImage *img)
+{
+    unsigned int p;
+    for (p = 0; p < TI84_FLASH_MAX_PAGES; p++) {
+        free(img->pages[p]);
+        img->pages[p] = NULL;
+        img->page_used[p] = 0;
+    }
+    img->num_pages = 0;
+}
+
+static int decode_8xk_hex(const byte *hex_data, size_t hex_len,
+                          FlashAppImage *img, char *err, size_t err_cap)
+{
+    unsigned int cur_page = 0;
+    size_t pos = 0;
+
+    memset(img, 0, sizeof(*img));
+
+    while (pos < hex_len) {
+        byte count, addr_hi, addr_lo, rectype, b, sum, cksum;
+        word addr;
+        unsigned int i;
+
+        while (pos < hex_len && hex_data[pos] != ':') {
+            pos++;
+        }
+        if (pos >= hex_len) break;
+        pos++;
+
+        if (pos + 8u > hex_len) {
+            snprintf(err, err_cap, "invalid .8xk Intel HEX: truncated record header");
+            goto fail;
+        }
+        if (parse_hex_byte(hex_data + pos, &count) != 0 ||
+            parse_hex_byte(hex_data + pos + 2u, &addr_hi) != 0 ||
+            parse_hex_byte(hex_data + pos + 4u, &addr_lo) != 0 ||
+            parse_hex_byte(hex_data + pos + 6u, &rectype) != 0) {
+            snprintf(err, err_cap, "invalid .8xk Intel HEX: malformed header hex");
+            goto fail;
+        }
+        pos += 8u;
+        addr = (word)(((word)addr_hi << 8) | addr_lo);
+
+        if (pos + ((size_t)count + 1u) * 2u > hex_len) {
+            snprintf(err, err_cap, "invalid .8xk Intel HEX: truncated record data");
+            goto fail;
+        }
+
+        sum = (byte)(count + addr_hi + addr_lo + rectype);
+
+        if (rectype == 0x00u) {
+            if (cur_page >= TI84_FLASH_MAX_PAGES) {
+                snprintf(err, err_cap, "invalid .8xk: exceeds %u Flash pages", TI84_FLASH_MAX_PAGES);
+                goto fail;
+            }
+            if (addr < 0x4000u || (size_t)(addr - 0x4000u) + count > TI84_FLASH_PAGE_SIZE) {
+                snprintf(err, err_cap, "invalid .8xk: record address 0x%04X out of Flash page range", addr);
+                goto fail;
+            }
+            if (!img->pages[cur_page]) {
+                img->pages[cur_page] = (byte *)malloc(TI84_FLASH_PAGE_SIZE);
+                if (!img->pages[cur_page]) {
+                    snprintf(err, err_cap, "out of memory decoding .8xk page %u", cur_page);
+                    goto fail;
+                }
+                memset(img->pages[cur_page], 0xFF, TI84_FLASH_PAGE_SIZE);
+            }
+            if (cur_page + 1u > img->num_pages) {
+                img->num_pages = cur_page + 1u;
+            }
+            for (i = 0; i < count; i++) {
+                if (parse_hex_byte(hex_data + pos + i * 2u, &b) != 0) {
+                    snprintf(err, err_cap, "invalid .8xk Intel HEX: malformed data byte");
+                    goto fail;
+                }
+                sum = (byte)(sum + b);
+                img->pages[cur_page][(addr - 0x4000u) + i] = b;
+            }
+            if ((size_t)(addr - 0x4000u) + count > img->page_used[cur_page]) {
+                img->page_used[cur_page] = (size_t)(addr - 0x4000u) + count;
+            }
+        } else if (rectype == 0x02u && count == 2u) {
+            byte p_hi, p_lo;
+            if (parse_hex_byte(hex_data + pos, &p_hi) != 0 ||
+                parse_hex_byte(hex_data + pos + 2u, &p_lo) != 0) {
+                snprintf(err, err_cap, "invalid .8xk Intel HEX: malformed page record");
+                goto fail;
+            }
+            sum = (byte)(sum + p_hi + p_lo);
+            cur_page = (unsigned int)(((word)p_hi << 8) | p_lo);
+        } else if (rectype == 0x01u) {
+            if (parse_hex_byte(hex_data + pos, &cksum) != 0 || (byte)(sum + cksum) != 0) {
+                snprintf(err, err_cap, "invalid .8xk Intel HEX: bad EOF checksum");
+                goto fail;
+            }
+            break;
+        } else {
+            for (i = 0; i < count; i++) {
+                if (parse_hex_byte(hex_data + pos + i * 2u, &b) != 0) {
+                    snprintf(err, err_cap, "invalid .8xk Intel HEX: malformed record");
+                    goto fail;
+                }
+                sum = (byte)(sum + b);
+            }
+        }
+
+        if (parse_hex_byte(hex_data + pos + (size_t)count * 2u, &cksum) != 0 ||
+            (byte)(sum + cksum) != 0) {
+            snprintf(err, err_cap, "invalid .8xk Intel HEX: checksum mismatch");
+            goto fail;
+        }
+        pos += ((size_t)count + 1u) * 2u;
+    }
+
+    if (img->num_pages == 0) {
+        snprintf(err, err_cap, "invalid .8xk: no Flash data records found");
+        goto fail;
+    }
+    return 0;
+
+fail:
+    free_flash_app_image(img);
+    return -1;
+}
+
+static int flash_page_is_erased(const TilemCalc *calc, unsigned int page)
+{
+    dword off = (dword)page * TI84_FLASH_PAGE_SIZE;
+    size_t i;
+    if (off + TI84_FLASH_PAGE_SIZE > calc->hw.romsize) {
+        return 0;
+    }
+    for (i = 0; i < TI84_FLASH_PAGE_SIZE; i++) {
+        if (calc->mem[off + i] != 0xFFu) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Install a decoded .8xk Flash App directly into the calculator's top free
+ * Flash App pages (0x69 downward on 2 MiB SE models, 0x29 downward on 1 MiB
+ * TI-84+, 0x15 downward on 512 KiB TI-83+). */
+static int direct_flash_install_8xk(TilemCalc *calc, const FlashAppImage *img,
+                                    char *err, size_t err_cap)
+{
+    unsigned int total_pages = (unsigned int)(calc->hw.romsize / TI84_FLASH_PAGE_SIZE);
+    unsigned int top_app_page;
+    unsigned int min_app_page;
+    unsigned int start_page;
+    unsigned int p;
+
+    if (total_pages >= 128u) {
+        top_app_page = 0x69u;
+        min_app_page = 0x20u;
+    } else if (total_pages >= 64u) {
+        top_app_page = 0x29u;
+        min_app_page = 0x18u;
+    } else if (total_pages >= 32u) {
+        top_app_page = 0x15u;
+        min_app_page = 0x08u;
+    } else {
+        snprintf(err, err_cap, "direct .8xk install unsupported for ROM size %u bytes",
+                 (unsigned)calc->hw.romsize);
+        return -1;
+    }
+
+    /* TI-83+/84+ Flash Apps occupy descending consecutive pages (page 0 at top). */
+    for (start_page = top_app_page; start_page >= min_app_page + img->num_pages - 1u; start_page--) {
+        int all_free = 1;
+        for (p = 0; p < img->num_pages; p++) {
+            if (!flash_page_is_erased(calc, start_page - p)) {
+                all_free = 0;
+                break;
+            }
+        }
+        if (all_free) {
+            for (p = 0; p < img->num_pages; p++) {
+                dword dst_off = (dword)(start_page - p) * TI84_FLASH_PAGE_SIZE;
+                if (img->pages[p]) {
+                    memcpy(calc->mem + dst_off, img->pages[p], TI84_FLASH_PAGE_SIZE);
+                } else {
+                    memset(calc->mem + dst_off, 0xFF, TI84_FLASH_PAGE_SIZE);
+                }
+            }
+            /* Lower Flash no-exec upper limit (port23) below the lowest installed app
+             * page so TI-OS can execute the newly installed app even on a restored .sav. */
+            if (calc->hw.hwregnames && calc->hwregs) {
+                unsigned int lowest_page = start_page - (img->num_pages - 1u);
+                int r;
+                for (r = 0; r < calc->hw.nhwregs; r++) {
+                    if (calc->hw.hwregnames[r] && strcmp(calc->hw.hwregnames[r], "port23") == 0) {
+                        if (lowest_page > 0u && calc->hwregs[r] >= lowest_page) {
+                            calc->hwregs[r] = lowest_page - 1u;
+                        }
+                        break;
+                    }
+                }
+            }
+            return 0;
+        }
+    }
+
+    snprintf(err, err_cap, "no %u consecutive free Flash App pages available (checked 0x%02X..0x%02X)",
+             img->num_pages, top_app_page, min_app_page);
+    return -1;
+}
+
+/* Send a decoded .8xk Flash App over TI-83+/84+ Silent Link. */
+static int link_send_8xk(TilemCalc *calc, const FlashAppImage *img,
+                         char *err, size_t err_cap)
+{
+    unsigned int p;
+
+    calc->linkport.linkemu = TILEM_LINK_EMULATOR_GRAY;
+
+    for (p = 0; p < img->num_pages; p++) {
+        size_t send_len;
+        size_t off;
+        if (!img->pages[p] || img->page_used[p] == 0) continue;
+        send_len = img->page_used[p];
+        if (send_len > TI84_FLASH_PAGE_SIZE) send_len = TI84_FLASH_PAGE_SIZE;
+
+        for (off = 0; off < send_len; off += TI84_FLASH_CHUNK) {
+            byte var_hdr[10];
+            byte cmd = 0;
+            byte rx_buf[LINK_RX_BUF_MAX];
+            size_t rx_len = 0;
+            size_t chunk_len = (send_len - off < TI84_FLASH_CHUNK) ? (send_len - off) : TI84_FLASH_CHUNK;
+            word chunk_addr = (word)(0x4000u + off);
+
+            var_hdr[0] = (byte)(chunk_len & 0xFFu);
+            var_hdr[1] = (byte)((chunk_len >> 8) & 0xFFu);
+            var_hdr[2] = TI84_TYPE_FLASH_APP;
+            var_hdr[3] = 0x00u;
+            var_hdr[4] = 0x00u;
+            var_hdr[5] = 0x80u;
+            var_hdr[6] = (byte)(chunk_addr & 0xFFu);
+            var_hdr[7] = (byte)((chunk_addr >> 8) & 0xFFu);
+            var_hdr[8] = (byte)(p & 0xFFu);
+            var_hdr[9] = (byte)((p >> 8) & 0xFFu);
+
+            if (link_send_packet(calc, LINK_CMD_VAR, var_hdr, sizeof(var_hdr), err, err_cap) != 0) {
+                return -1;
+            }
+            if (link_expect_ack(calc, "after Flash VAR", err, err_cap) != 0) {
+                return -1;
+            }
+            if (link_recv_packet(calc, &cmd, rx_buf, sizeof(rx_buf), &rx_len, err, err_cap) != 0) {
+                return -1;
+            }
+            if (cmd == LINK_CMD_EXIT) {
+                snprintf(err, err_cap,
+                         "Silent Link calculator rejected Flash App at page %u offset 0x%04X (SKIP/EXIT)",
+                         p, chunk_addr);
+                return -1;
+            }
+            if (cmd != LINK_CMD_CTS) {
+                snprintf(err, err_cap,
+                         "Silent Link expected CTS (0x09) for Flash App, got 0x%02X", cmd);
+                return -1;
+            }
+            if (link_send_packet(calc, LINK_CMD_ACK, NULL, 0, err, err_cap) != 0) {
+                return -1;
+            }
+            if (link_send_packet(calc, LINK_CMD_DATA, img->pages[p] + off, chunk_len, err, err_cap) != 0) {
+                return -1;
+            }
+            if (link_expect_ack(calc, "after Flash DATA", err, err_cap) != 0) {
+                return -1;
+            }
+        }
+    }
+
+    if (link_send_packet(calc, LINK_CMD_EOT, NULL, 0, err, err_cap) != 0) {
+        return -1;
+    }
+    if (link_expect_ack(calc, "after Flash EOT", err, err_cap) != 0) {
+        return -1;
+    }
     return 0;
 }
 
@@ -694,12 +993,26 @@ int ti84_load_file(TilemCalc *calc, const char *path, Ti84LoadMode mode, Ti84Loa
         }
         result->raw_size = data_len;
         result->payload_size = data_len;
-        if (mode == TI84_LOAD_MODE_LINK && data_len > 0) {
-            if (queue_graylink_bytes(calc, data, data_len) != 0) {
-                snprintf(result->error, sizeof(result->error), "GrayLink send failed for .8xk");
+        if (data_len > 0) {
+            FlashAppImage img;
+            if (decode_8xk_hex(data, data_len, &img, result->error, sizeof(result->error)) != 0) {
                 free(buf);
                 return -1;
             }
+            if (mode == TI84_LOAD_MODE_LINK) {
+                if (link_send_8xk(calc, &img, result->error, sizeof(result->error)) != 0) {
+                    free_flash_app_image(&img);
+                    free(buf);
+                    return -1;
+                }
+            } else {
+                if (direct_flash_install_8xk(calc, &img, result->error, sizeof(result->error)) != 0) {
+                    free_flash_app_image(&img);
+                    free(buf);
+                    return -1;
+                }
+            }
+            free_flash_app_image(&img);
         }
         free(buf);
         result->ok = 1;
