@@ -18,16 +18,16 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            artifact: ti84emu-linux-x64
-            archive: ti84emu-linux-x64.tar.gz
+            artifact: ti84-tools-linux-x64
+            archive: ti84-tools-linux-x64.tar.gz
             cmake_extra: ""
           - os: macos-latest
-            artifact: ti84emu-macos-universal
-            archive: ti84emu-macos-universal.tar.gz
+            artifact: ti84-tools-macos-universal
+            archive: ti84-tools-macos-universal.tar.gz
             cmake_extra: -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
           - os: windows-latest
-            artifact: ti84emu-windows-x64
-            archive: ti84emu-windows-x64.zip
+            artifact: ti84-tools-windows-x64
+            archive: ti84-tools-windows-x64.zip
             cmake_extra: ""
 
     steps:
@@ -60,7 +60,7 @@ jobs:
         shell: bash
         run: |
           cmake --install build-release --prefix dist
-          tar -C dist/bin -czf "${{ matrix.archive }}" ti84emu
+          tar -C dist/bin -czf "${{ matrix.archive }}" ti84emu ti84dis
           ls -lh "${{ matrix.archive }}"
 
       - name: Package (Windows)
@@ -68,7 +68,7 @@ jobs:
         shell: pwsh
         run: |
           cmake --install build-release --prefix dist
-          Compress-Archive -Path dist/bin/ti84emu.exe -DestinationPath "${{ matrix.archive }}" -Force
+          Compress-Archive -Path dist/bin/ti84emu.exe, dist/bin/ti84dis.exe -DestinationPath "${{ matrix.archive }}" -Force
           Get-Item "${{ matrix.archive }}"
 
       - name: Upload release archive artifact
@@ -96,7 +96,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd release-assets
-          sha256sum ti84emu-* > SHA256SUMS.txt
+          sha256sum ti84-tools-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -104,33 +104,36 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            ## Prebuilt Binaries (`ti84emu`)
+            ## Prebuilt Binaries (`ti84emu` + `ti84dis`)
 
-            No external libraries are required. You only need to supply your own monochrome TI-84+ / TI-83+ `.rom` image (none are included).
+            Each archive includes both **`ti84emu`** (headless TI-84+ emulator & tracer) and **`ti84dis`** (standalone Z80 & TI-84+ disassembler). No external libraries are required. Supply your own monochrome TI-84+ / TI-83+ `.rom` image when running `ti84emu` (none are included).
 
             ### macOS (Apple Silicon & Intel)
 
             ```bash
-            tar -xzf ti84emu-macos-universal.tar.gz
-            chmod +x ti84emu
-            # If macOS blocks the unsigned binary on first run:
-            xattr -d com.apple.quarantine ti84emu
+            tar -xzf ti84-tools-macos-universal.tar.gz
+            chmod +x ti84emu ti84dis
+            # If macOS blocks the unsigned binaries on first run:
+            xattr -d com.apple.quarantine ti84emu ti84dis
             ./ti84emu --version
+            ./ti84dis --version
             ```
 
             ### Windows (x64, PowerShell)
 
             ```powershell
-            Expand-Archive ti84emu-windows-x64.zip -DestinationPath .
+            Expand-Archive ti84-tools-windows-x64.zip -DestinationPath .
             .\ti84emu.exe --version
+            .\ti84dis.exe --version
             ```
 
             ### Linux (x64)
 
             ```bash
-            tar -xzf ti84emu-linux-x64.tar.gz
-            chmod +x ti84emu
+            tar -xzf ti84-tools-linux-x64.tar.gz
+            chmod +x ti84emu ti84dis
             ./ti84emu --version
+            ./ti84dis --version
             ```
 
             ### Quick Run
@@ -139,11 +142,15 @@ jobs:
             # Boot a ROM, navigate MATH -> NUM, and print the 16x8 LCD screen + highlighted item
             ti84emu --quiet --rom ti84plus.rom --auto-wait --wait-idle \
               --key ON --key CLEAR --keys MATH,RIGHT --screen-ocr
+
+            # Disassemble a Flash App into spasm-ready assembly with automatic code/data separation
+            # (add --inc path/to/ti83plus.inc for TI-OS bcall/flag/RAM symbol names)
+            ti84dis --spasm --cfg myapp.8xk > myapp.asm
             ```
 
             For Z80 assembly setup (`spasm-ng` and `rabbitsign`), see [`z80-toolchain/README.md`](https://github.com/CodingFor84/ti84-tools/blob/main/z80-toolchain/README.md).
             Verify downloads against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt` on Linux/macOS or `Get-FileHash` on Windows).
           files: |
-            release-assets/ti84emu-*.tar.gz
-            release-assets/ti84emu-*.zip
+            release-assets/ti84-tools-*.tar.gz
+            release-assets/ti84-tools-*.zip
             release-assets/SHA256SUMS.txt

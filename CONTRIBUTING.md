@@ -45,17 +45,18 @@ bash z80-toolchain/verify-milestone-1.sh
 
 ## Repository Layout
 
-- `ti84emu/` — Headless C emulator CLI (`src/`), vendored `libtilemcore` (`third_party/tilem-emu/`), and Python 3 test suite (`tests/`).
+- `ti84emu/` — Headless C emulator CLI (`src/`), vendored `libtilemcore` (`third_party/tilem-emu/`), shared `ti84_z80dis` library, and Python 3 test suite (`tests/`).
+- `ti84dis/` — Standalone C11 Z80 & TI-84+ disassembler CLI (`src/`) and Python 3 test suite (`tests/`).
 - `z80-toolchain/` — `ti83plus.inc`, minimal Z80 examples (`examples/`), and verification scripts.
 - `.github/workflows/` — Cross-platform CI and tag-triggered release workflows (`linux`, `macos`, `windows`).
 
 ## Conventions
 
-- **Keep `ti84emu` zero-dependency and portable** across Linux (GCC/Clang), macOS (Apple Clang), and Windows (MSVC/MinGW).
-- **Keep strict compiler warnings on our code:** Leave warning suppression isolated to the `tilemcore` and `stb_image_write` targets, and keep `-Wall -Wextra` (or `/W3` on MSVC) clean for `ti84emu/src/*.c`.
-- **Use Python 3 standard library only for tests** (`ti84emu/tests/run_tests.py`) so CTest runs the same way on every OS without extra installs.
+- **Keep `ti84emu` and `ti84dis` zero-dependency and portable** across Linux (GCC/Clang), macOS (Apple Clang), and Windows (MSVC/MinGW).
+- **Keep strict compiler warnings on our code:** Leave warning suppression isolated to the `tilemcore` and `stb_image_write` targets, and keep `-Wall -Wextra` (or `/W3` on MSVC) clean for `ti84emu/src/*.c` and `ti84dis/src/*.c`.
+- **Use Python 3 standard library only for tests** (`ti84emu/tests/run_tests.py`, `ti84dis/tests/run_tests.py`) so CTest runs the same way on every OS without extra installs.
 - **Never commit proprietary ROMs or save states:** Leave `*.rom` and `*.sav` files out of git history. Use `ti84emu/tests/gen_test_roms.py` for automated test fixtures.
-- **Keep docs synchronized:** When you add, rename, or change a CLI flag or output format, update `README.md` and `ti84emu/README.md` in the same pull request.
+- **Keep docs synchronized:** When you add, rename, or change a CLI flag or output format, update `README.md`, `ti84emu/README.md`, and `ti84dis/README.md` in the same pull request.
 
 ## Pull Requests and Releases
 

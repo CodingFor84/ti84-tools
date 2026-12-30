@@ -1,6 +1,6 @@
 # ti84-tools
 
-Run monochrome TI-84+ (Z80) programs, press hardware keys, capture LCD screenshots, and inspect memory from the command line with zero external library dependencies.
+Run, trace, and disassemble monochrome TI-84+ (Z80) programs and Flash apps from the command line with zero external library dependencies.
 
 [Reference Docs](https://codingfor84.github.io/) · [Releases](https://github.com/CodingFor84/ti84-tools/releases) · [Issues](https://github.com/CodingFor84/ti84-tools/issues)
 
@@ -52,17 +52,17 @@ Search results for HELLO (5 bytes):
 - A monochrome TI-84+ or TI-83+ `.rom` image dumped from your calculator (no proprietary ROMs are bundled in this repository).
 - For trying the CLI without a calculator ROM, Python 3 lets you generate synthetic test ROMs via `python3 ti84emu/tests/gen_test_roms.py`.
 
-### 1. Download `ti84emu`
+### 1. Download `ti84emu` & `ti84dis`
 
-Grab the prebuilt archive for your platform from [GitHub Releases (`v0.1.0`)](https://github.com/CodingFor84/ti84-tools/releases/tag/v0.1.0):
+Grab the prebuilt archive for your platform from [GitHub Releases](https://github.com/CodingFor84/ti84-tools/releases/latest) (each archive includes both `ti84emu` and `ti84dis`):
 
 | Platform | Archive |
 | :--- | :--- |
-| Linux (x64) | `ti84emu-linux-x64.tar.gz` |
-| macOS (Apple Silicon + Intel) | `ti84emu-macos-universal.tar.gz` |
-| Windows (x64) | `ti84emu-windows-x64.zip` |
+| Linux (x64) | `ti84-tools-linux-x64.tar.gz` |
+| macOS (Apple Silicon + Intel) | `ti84-tools-macos-universal.tar.gz` |
+| Windows (x64) | `ti84-tools-windows-x64.zip` |
 
-Verify downloads against `SHA256SUMS.txt` on the same release page, then extract `ti84emu` (or `ti84emu.exe`) onto your `PATH`.
+Verify downloads against `SHA256SUMS.txt` on the same release page, then extract `ti84emu` and `ti84dis` (or `ti84emu.exe` and `ti84dis.exe`) onto your `PATH`.
 
 ### 2. Run your first command
 
@@ -105,7 +105,7 @@ See [`z80-toolchain/README.md`](z80-toolchain/README.md) for installing `spasm-n
 - **Hardware key taps and chords:** Tap, hold, or release any of the 50 TI-84+ keys, including simultaneous chords such as `2ND+UP,CLEAR`.
 - **Two `.8xp` load modes:** Inject `AsmPrgm` payloads straight into `$9D95` (`userMem`) for fast unit tests, or queue bytes over the virtual GrayLink port.
 - **Built-in Z80 + TI-OS disassembler & tracer:** Load `.lab`/`.sym`/`.inc` symbol tables (`--sym`), disassemble live memory or any Flash page (`--disasm`, `--disasm-page`), record a circular execution trace (`--trace`, auto-dumped on crash), log non-stopping breakpoint hits (`--break-log`), and inspect the call stack (`--stack`).
-- **Standalone `ti84dis` disassembler CLI:** Disassemble `.8xp` programs, `.8xk` Flash apps, raw `.bin` files, or full TI-OS `.rom` images (with automatic `bcall` jump-table resolution) — see [`ti84dis/README.md`](ti84dis/README.md).
+- **Standalone `ti84dis` disassembler CLI:** Disassemble `.8xp` programs, `.8xk` Flash apps, raw `.bin` files, or full TI-OS `.rom` images into clean listings or drop-in `spasm`-assemblable source (`--spasm`), with recursive-descent code/data separation (`--cfg`), `.blk` control files, `(iy + flag)` and RAM equate decoding, `.8xk` `$4000` header framing, cross-references (`--xref`), and automatic `bcall` jump-table resolution — see [`ti84dis/README.md`](ti84dis/README.md).
 - **Full memory visibility:** Inspect Z80 registers and bank page mappings, hex-dump logical memory (by hex, symbol, or register), and search across all Flash ROM and RAM pages for ASCII or hex patterns.
 - **Structured JSON output:** Pass `--json` to get machine-readable results from every action for scripts and automated test suites.
 
@@ -135,7 +135,12 @@ ti84emu --rom <path> [global options] [ordered actions...]
 | `--rom <path>` | Monochrome TI-84+ / TI-83+ `.rom` image (required unless `--list-keys`, `--help`, or `--version`) |
 | `--model <id\|name>` | Model: `ti84p` (default), `ti84pse`, `ti83p`, `ti83pse`, `ti83` |
 | `--load <file.8xp\|.8xk>` | Load a program or Flash app (`--load-mode ram` default or `link`) |
-| `--break <addr>` | Add a PC execution breakpoint in hex (e.g., `0080`, `$4000`, `0x9D95`) |
+| `--load-mode <ram\|link>` | Select how subsequent `--load` actions inject `.8xp` files (`ram` or `link`) |
+| `--sym <path>` | Load `.lab`, `.sym`, or `.inc` symbol/equate tables (repeatable) |
+| `--break <addr>` | Add a PC breakpoint by hex, symbol name, or register (`PC`, `HL`, `SP`, etc.) |
+| `--break-log <addr\|sym>[:max]` | Log non-stopping breakpoint hits (default `max: 32`, up to `1024`) |
+| `--clear-breaks` | Clear all active breakpoints and `--break-log` points |
+| `--trace [N]` / `--dump-trace [N]` | Record a circular execution trace (default `64` entries) and dump it on demand or crash |
 | `--run-cycles <N>` / `--run-ms <ms>` | Execute up to `N` cycles or `<ms>` ms (stops early on breakpoint) |
 | `--wait-idle [max-ms]` | Step in 20 ms slices until halted & LCD unchanged for 60 ms, breakpoint, or timeout (default: `5000`) |
 | `--auto-wait` | Automatically run `--wait-idle` after every `--key` / `--keys` step |
@@ -145,10 +150,23 @@ ti84emu --rom <path> [global options] [ordered actions...]
 | `--screen-ocr` | Decode the 96×64 LCD into a 16×8 ASCII grid via strict exact 5×7 matching (`?` for unrecognized/small-font cells) and list highlighted spans |
 | `--screen-pbm` / `--screen-png <path>` | Save the 96×64 monochrome LCD as binary PBM (`P4`) or PNG |
 | `--regs` | Print Z80 registers, flags, and active Flash/RAM page mapping |
-| `--mem <addr>:<len>` | Hex + ASCII dump of Z80 logical address space |
+| `--disasm <addr\|sym>[:count]` | Disassemble `count` instructions from logical memory (default `16`; accepts hex, symbol, or register like `PC`) |
+| `--disasm-page <page>:<addr>[:count]` | Disassemble from any Flash ROM page regardless of current bank mapping (default `16`) |
+| `--stack [N]` | Inspect the top `N` 16-bit stack words with symbol annotations (default `8`) |
+| `--mem <addr>:<len>` | Hex + ASCII dump of Z80 logical address space (hex, symbol, or register) |
 | `--search <str>` / `--search-hex <bytes>` | Search all Flash ROM and RAM pages |
 | `--json` / `--quiet` | Emit structured JSON output / suppress `libtilemcore` warnings |
 | `--list-keys` | List all 50 supported hardware key names and exit |
+
+### Disassembling Programs & Flash Apps (`ti84dis`)
+
+```bash
+# Disassemble a Flash App into drop-in spasm source with automatic code/data separation
+ti84dis --spasm --cfg --inc z80-toolchain/inc/ti83plus.inc myapp.8xk > myapp.asm
+
+# Disassemble an .8xp program with auto-labels and caller cross-references
+ti84dis --labels --xref --inc z80-toolchain/inc/ti83plus.inc hello.8xp
+```
 
 ### Cold-Booting a Fresh TI-84+ ROM
 
@@ -165,7 +183,7 @@ ti84emu --quiet --rom ti84plus.rom --sav ready.sav --auto-wait \
   --key PRGM --screen-ocr
 ```
 
-For every option, example, and implementation note, see [`ti84emu/README.md`](ti84emu/README.md). For assembling `.8xp` programs and signing `.8xk` Flash apps, see [`z80-toolchain/README.md`](z80-toolchain/README.md).
+For every option, example, and implementation note, see [`ti84emu/README.md`](ti84emu/README.md) and [`ti84dis/README.md`](ti84dis/README.md). For assembling `.8xp` programs and signing `.8xk` Flash apps, see [`z80-toolchain/README.md`](z80-toolchain/README.md).
 
 ## Issues & Feature Requests
 
