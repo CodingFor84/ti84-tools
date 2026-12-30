@@ -15,7 +15,7 @@ cmake --build --preset default
 ctest --preset default --output-on-failure
 ```
 
-For Release builds:
+For Release builds (and to keep global terminal binaries synced with the latest committed build):
 
 ```bash
 cmake --preset release
@@ -23,6 +23,8 @@ cmake --build --preset release
 ctest --preset release --output-on-failure
 cmake --install build-release --prefix "$HOME/.local"
 ```
+
+Always run the Release build, test, and `cmake --install` sequence above after committing or pulling changes to `ti84emu` or `ti84dis` so `$HOME/.local/bin/{ti84emu,ti84dis}` stays synced with the latest verified build.
 
 On Windows, configure inside an MSVC Developer Command Prompt (CI uses `ilammy/msvc-dev-cmd@v1`).
 
