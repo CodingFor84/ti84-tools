@@ -19,7 +19,7 @@ From the repository root:
 ```bash
 cmake --preset default                         # configure with Ninja
 cmake --build --preset default                 # build tilemcore, stb_image_write, and ti84emu
-ctest --preset default --output-on-failure     # run automated synthetic-ROM test suite (14 tests)
+ctest --preset default --output-on-failure     # run automated synthetic-ROM test suite (19 tests)
 cmake --install build --prefix "$HOME/.local"  # install to $HOME/.local/bin/ti84emu
 ```
 
@@ -46,7 +46,8 @@ Actions are **repeatable** and execute in **exact CLI order**, so scripts and de
 | `--rom <path>` | TI-84+ `.rom` image (required unless `--list-keys` / `--help` / `--version`). |
 | `--sav <path>` | Optional TilEm `.sav` state file. |
 | `--model <id\|name>` | Calculator model: `ti84p` (default, `'4'`), `ti84pse` (`'z'`), `ti83p` (`'p'`), `ti83pse` (`'s'`), `ti83` (`'3'`). |
-| `--load-mode <ram\|link>` | Loading mode: `ram` (default; injects `.8xp` `AsmPrgm` payload to `$9D95`, or decodes `.8xk` Intel HEX pages directly into descending free Flash App pages) or `link` (transfers via TI-83+/84+ Silent Link on the virtual GrayLink port). |
+| `--sym <path>` | Load symbol definitions (`.lab` from `spasm -L`, `.sym` from ZDS, or `.inc` such as `ti83plus.inc`). Repeatable. |
+| `--trace [N]` | Record the last `N` executed instructions in a circular ring buffer (default `64`, max `65536`). Automatically dumped on crash. |
 | `--hold-ms <ms>` | Default duration for `--key` / `--keys` taps (default: `50`). |
 | `--auto-wait` | Automatically run `--wait-idle` (up to `5000` ms) after each `--key` tap and after each step in `--keys`. |
 | `--allow-crash` | Still print crash warnings to `stderr` and set `"crash":true` in JSON, but exit `0` (`"ok":true`) instead of `3`. |
@@ -60,11 +61,13 @@ Actions are **repeatable** and execute in **exact CLI order**, so scripts and de
 
 | Flag | Description |
 | :--- | :--- |
-| `--load <file.8xp\|.8xk>` | Parse via bounds-checked pure-C TI-83F (`.8xp`) / TIFL (`.8xk`) parsers and load via `--load-mode`. |
+| `--load-mode <ram\|link>` | Set loading mode for subsequent `--load` actions: `ram` (default; injects `.8xp` `AsmPrgm` to `$9D95` or `.8xk` directly into free Flash App pages) or `link` (Silent Link over virtual GrayLink). |
+| `--load <file.8xp\|.8xk>` | Parse via bounds-checked pure-C TI-83F (`.8xp`) / TIFL (`.8xk`) parsers and load via the active `--load-mode`. |
 | `--reset` | Reset CPU and calculator hardware. |
 | `--save-state <path>` | Save a TilEm `.sav` state file (RAM, LCD, CPU, and hardware state) for fast resume with `--sav`. |
-| `--break <addr>` | Add a PC execution breakpoint (hex, e.g. `0080`, `$4000`, `0x9D95`). |
-| `--clear-breaks` | Remove all active breakpoints. |
+| `--break <addr\|sym>` | Add a PC execution breakpoint (hex, symbol from `--sym`, or register `PC`/`SP`/`HL`/`IX`/`IY`). |
+| `--break-log <addr\|sym>[:max]` | Log hits (page, PC, instruction, registers) without halting execution (default max `32`, max `1024`). |
+| `--clear-breaks` | Remove all active breakpoints and `--break-log` hooks. |
 | `--run-cycles <N>` | Execute up to `N` Z80 clock cycles (stops early on breakpoint/exception). |
 | `--run-ms <ms>` | Execute up to `<ms>` milliseconds (stops early on breakpoint/exception). |
 | `--wait-idle [max-ms]` | Step in 20 ms slices until the CPU is halted with an unchanged 96×64 LCD for 3 consecutive slices (60 ms), hits a breakpoint/invalid/undocumented instruction, or reaches `max-ms` (default: `5000`). |
@@ -76,8 +79,12 @@ Actions are **repeatable** and execute in **exact CLI order**, so scripts and de
 | `--screen-ocr` | Decode the 96×64 monochrome LCD framebuffer into a fixed 16×8 UTF-8 grid (1 display column per cell) using strict exact 5×7 matching across ASCII and TI-84+ math/keyboard/catalog symbols (`²`, `³`, `⁻`, `√`, `π`, `→`, `≤`, `≥`, `≠`, `°`, `θ`, `Σ`, `σ`, `χ`, `Δ`, subscripts `₁`–`₇`, etc., with normal/inverted video and `±1px` shift support for right-aligned OS text; unrecognized or small-font cells output `?`) and list contiguous highlighted spans. |
 | `--screen-pbm <path>` | Capture 96×64 monochrome LCD framebuffer as binary PBM (`P4`). |
 | `--screen-png <path>` | Capture 96×64 monochrome LCD framebuffer as 8-bit grayscale PNG. |
-| `--regs` | Dump Z80 registers (`AF`, `BC`, `DE`, `HL`, `IX`, `IY`, `SP`, `PC`, shadow regs, `I`, `R`, `IFF1/2`, `IM`, flags) and bank page map. |
-| `--mem <addr>:<len>` | Hex + ASCII dump of Z80 logical address space (e.g. `8508:80`). |
+| `--regs` | Dump Z80 registers, flags, bank page map, and the disassembled instruction at `PC`. |
+| `--mem <addr\|sym>:<len>` | Hex + ASCII dump of Z80 logical address space (e.g. `8508:80`, `OP1:16`, or `HL:32`). |
+| `--disasm <addr\|sym>[:count]` | Disassemble live mapped Z80 memory with TI-OS `bcall`/`bjump` and symbol annotations (default `16`, max `4096`). |
+| `--disasm-page <page>:<addr>[:count]` | Disassemble a specific Flash ROM page directly even when not mapped into a bank (e.g. `1B:4000:16`). |
+| `--dump-trace [K]` | Dump the last `K` instructions from the `--trace` ring buffer (default: all buffered entries). |
+| `--stack [N]` | Dump top `N` 16-bit stack words from `SP` with symbol lookup (default `8`, max `64`). |
 | `--search <str>` | Search all Flash ROM and RAM pages for ASCII text (prefix `hex:` for bytes). |
 | `--search-hex <bytes>` | Search all Flash ROM and RAM pages for a hex byte pattern (e.g. `DEADBEEF`). |
 

@@ -104,7 +104,9 @@ See [`z80-toolchain/README.md`](z80-toolchain/README.md) for installing `spasm-n
 - **Dual screen capture:** Dump the 16×8 homescreen `textShadow` grid (`$8508`–`$8587`) as text or save the 96×64 monochrome LCD as PBM (`P4`) or PNG.
 - **Hardware key taps and chords:** Tap, hold, or release any of the 50 TI-84+ keys, including simultaneous chords such as `2ND+UP,CLEAR`.
 - **Two `.8xp` load modes:** Inject `AsmPrgm` payloads straight into `$9D95` (`userMem`) for fast unit tests, or queue bytes over the virtual GrayLink port.
-- **Full memory visibility:** Inspect Z80 registers and bank page mappings, hex-dump logical memory, and search across all Flash ROM and RAM pages for ASCII or hex patterns.
+- **Built-in Z80 + TI-OS disassembler & tracer:** Load `.lab`/`.sym`/`.inc` symbol tables (`--sym`), disassemble live memory or any Flash page (`--disasm`, `--disasm-page`), record a circular execution trace (`--trace`, auto-dumped on crash), log non-stopping breakpoint hits (`--break-log`), and inspect the call stack (`--stack`).
+- **Standalone `ti84dis` disassembler CLI:** Disassemble `.8xp` programs, `.8xk` Flash apps, raw `.bin` files, or full TI-OS `.rom` images (with automatic `bcall` jump-table resolution) — see [`ti84dis/README.md`](ti84dis/README.md).
+- **Full memory visibility:** Inspect Z80 registers and bank page mappings, hex-dump logical memory (by hex, symbol, or register), and search across all Flash ROM and RAM pages for ASCII or hex patterns.
 - **Structured JSON output:** Pass `--json` to get machine-readable results from every action for scripts and automated test suites.
 
 ## Comparison

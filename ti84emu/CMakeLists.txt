@@ -65,6 +65,16 @@ else()
     target_compile_options(stb_image_write PRIVATE -w)
 endif()
 
+# Shared Z80 disassembler & symbol table library (strict warnings)
+add_library(ti84_z80dis STATIC "${SRC_DIR}/z80dis.c")
+target_include_directories(ti84_z80dis PUBLIC "${SRC_DIR}")
+if(MSVC)
+    target_compile_definitions(ti84_z80dis PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(ti84_z80dis PRIVATE /W3)
+else()
+    target_compile_options(ti84_z80dis PRIVATE -Wall -Wextra)
+endif()
+
 # ti84emu CLI executable (strict warnings on own source files)
 add_executable(ti84emu
     "${SRC_DIR}/main.c"
@@ -81,7 +91,7 @@ else()
     target_compile_options(ti84emu PRIVATE -Wall -Wextra)
 endif()
 
-target_link_libraries(ti84emu PRIVATE tilemcore stb_image_write)
+target_link_libraries(ti84emu PRIVATE tilemcore stb_image_write ti84_z80dis)
 if(NOT WIN32)
     target_link_libraries(ti84emu PRIVATE m)
 endif()

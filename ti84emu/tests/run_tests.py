@@ -688,7 +688,110 @@ def main() -> int:
         assert any(m["kind"] == "flash" and m["page"] == "29" and m["offset"] == "0008" for m in find_entry["matches"]), find_entry
         print("  OK: .8xk Intel HEX decoded and installed into Flash App page 0x29 @ $4000")
 
-    print("ALL 15 TESTS PASSED!")
+        print("[16/19] Testing --sym, --disasm, --disasm-page, --stack, and enhanced --regs...")
+        sym_file = tmp / "test.lab"
+        sym_file.write_text("BootStart = $0000\nLoopEntry = $8003\n", encoding="utf-8")
+        inc_file = tmp / "mini.inc"
+        inc_file.write_text("_PutS equ 450Ah\nOP1 equ 8478h\n", encoding="utf-8")
+
+        dis_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(app_rom),
+                "--sym", str(inc_file),
+                "--sym", str(sym_file),
+                "--disasm", "BootStart:4",
+                "--disasm-page", "29:4000:4",
+                "--stack", "4",
+                "--regs",
+                "--json",
+            ],
+        )
+        dis_doc = json.loads(dis_res.stdout)
+        assert dis_doc["ok"] is True, dis_doc
+        d_live = [r for r in dis_doc["results"] if r.get("type") == "disasm"][0]
+        assert len(d_live["instructions"]) == 4, d_live
+        assert d_live["instructions"][0].get("label") == "BootStart", d_live
+        d_page = [r for r in dis_doc["results"] if r.get("type") == "disasm_page"][0]
+        assert d_page["page"] == "29" and len(d_page["instructions"]) == 4, d_page
+        stk = [r for r in dis_doc["results"] if r.get("type") == "stack"][0]
+        assert len(stk["words"]) == 4, stk
+        regs = [r for r in dis_doc["results"] if r.get("type") == "regs"][0]
+        assert "pc_page" in regs and "pc_insn" in regs and regs["pc_insn"], regs
+        print("  OK: --sym, --disasm, --disasm-page, --stack, and --regs pc_insn verified")
+
+        print("[17/19] Testing --trace circular ring buffer & --dump-trace...")
+        trace_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(basic_rom),
+                "--sym", str(sym_file),
+                "--trace", "8",
+                "--run-cycles", "500",
+                "--dump-trace", "5",
+                "--json",
+            ],
+        )
+        trace_doc = json.loads(trace_res.stdout)
+        assert trace_doc["ok"] is True, trace_doc
+        tr = [r for r in trace_doc["results"] if r.get("type") == "trace"][0]
+        assert tr["count"] == 5 and tr["total_steps"] >= 8, tr
+        assert all("pc" in e and "insn" in e and "page" in e for e in tr["entries"]), tr
+        print("  OK: --trace ring buffer wrapped cleanly and --dump-trace returned last 5 instructions")
+
+        print("[18/19] Testing --break-log non-stopping hit logger & symbolic --break / --mem...")
+        # Build a tiny 1 MiB TI-84+ ROM that loops at $0003 (NOP; JR -3) after LD SP,$C000
+        # TI-84+ boots on page 0x3F at PC=$0000 (mirroring on page 0x00 too).
+        loop_rom = tmp / "loop.rom"
+        lbytes = bytearray(1024 * 1024)
+        loop_code = bytes([0x31, 0x00, 0xC0, 0x00, 0x18, 0xFD])
+        lbytes[0:6] = loop_code
+        lbytes[0x3F * 0x4000 : 0x3F * 0x4000 + 6] = loop_code
+        loop_rom.write_bytes(bytes(lbytes))
+
+        bl_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(loop_rom),
+                "--sym", str(sym_file),
+                "--break-log", "LoopEntry:4",
+                "--run-cycles", "300",
+                "--mem", "BootStart:6",
+                "--json",
+            ],
+        )
+        bl_doc = json.loads(bl_res.stdout)
+        assert bl_doc["ok"] is True, bl_doc
+        bl = [r for r in bl_doc["results"] if r.get("type") == "break_log"][0]
+        assert bl["count"] == 4 and bl["total_hits"] >= 4, bl
+        assert all(h["pc"] == "8003" and h.get("sym") == "LoopEntry" for h in bl["hits"]), bl
+        mem = [r for r in bl_doc["results"] if r.get("type") == "mem"][0]
+        assert mem["addr"] == "0000" and mem["hex"] == "3100C00018FD", mem
+        print("  OK: --break-log logged 4 hits without stopping; symbolic --mem verified")
+
+        print("[19/19] Testing ordered --load-mode switching...")
+        lm_res = run_emu(
+            emu,
+            [
+                "--quiet",
+                "--rom", str(app_rom),
+                "--load-mode", "ram",
+                "--load", str(test_8xk),
+                "--load-mode", "link",
+                "--regs",
+                "--json",
+            ],
+        )
+        lm_doc = json.loads(lm_res.stdout)
+        assert lm_doc["ok"] is True, lm_doc
+        lm_load = [r for r in lm_doc["results"] if r.get("type") == "load"][0]
+        assert lm_load["mode"] == "ram", lm_load
+        print("  OK: ordered --load-mode preserved per-action mode")
+
+    print("ALL 19 TESTS PASSED!")
     return 0
 
 
