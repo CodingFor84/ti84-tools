@@ -39,4 +39,4 @@ On Windows, configure inside an MSVC Developer Command Prompt (CI uses `ilammy/m
 ## Git Push Policy
 
 - Never force-push `main`.
-- Tagged releases (`v*`) trigger `.github/workflows/release.yml`, which strictly gates GitHub Release publishing on passing builds and CTest suites across Linux, macOS, and Windows.
+- Tagged releases (`v*`) trigger `.github/workflows/release.yml`, which strictly gates GitHub Release publishing on passing builds and CTest suites across Linux, macOS, and Windows. See `RELEASE.md` for the full release checklist and version-bump locations.
