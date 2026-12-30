@@ -48,6 +48,9 @@ static void print_usage(FILE *out)
         "  --inc <path>          Load TI-OS equates (.inc, e.g. ti83plus.inc); repeatable\n"
         "  --sym <path>          Load symbols (.lab, .sym, .inc); repeatable\n"
         "  --org <addr>          Override base address in hex (default: $9D95 .8xp, $4000 .8xk, $0000 .bin)\n"
+        "  --spasm               Emit drop-in spasm-ng re-assemblable output (implies --labels)\n"
+        "  --labels              Run 2-pass auto-labeling (L_XXXX:) for in-range targets\n"
+        "  --xref                Emit ; XREF: caller comments above referenced labels\n"
         "  --no-macros           Disable TI-OS bcall/bjump macro expansion\n"
         "  --version             Print version and exit\n"
         "  -h, --help            Show this help text and exit\n",
@@ -267,20 +270,247 @@ static void parse_rom_bcall_table(const uint8_t *rom, size_t rom_len,
     }
 }
 
-/* ---------- Buffer Disassembly Printer ---------- */
+/* ---------- Disassembly Configuration & 2-Pass Label/Xref Map ---------- */
 
-static void disasm_buffer(FILE *out, const uint8_t *data, size_t len, uint16_t org,
-                          int page_num, const Ti84SymTable *syms, const BcallTable *bt,
-                          int ti_macros)
+#define MAX_XREF_DISPLAY 8
+
+typedef struct {
+    int ti_macros;
+    int spasm_mode;
+    int use_labels;
+    int show_xref;
+    const char *const *inc_paths;
+    int n_inc_paths;
+} DisasmConfig;
+
+static void emit_spasm_preamble(FILE *out, uint16_t org, const DisasmConfig *cfg)
+{
+    int i;
+    if (!cfg || !cfg->spasm_mode) {
+        return;
+    }
+    for (i = 0; i < cfg->n_inc_paths; i++) {
+        fprintf(out, "#include \"%s\"\n", cfg->inc_paths[i]);
+    }
+    if (cfg->ti_macros) {
+        fprintf(out, "#define bcall(addr) rst 28h \\ .dw addr\n");
+        fprintf(out, "#define bjump(addr) call $0050 \\ .dw addr\n");
+    }
+    fprintf(out, ".org $%04X\n\n", (unsigned)org);
+}
+
+typedef struct {
+    uint16_t *callers;
+    size_t count;
+    size_t cap;
+} XrefList;
+
+typedef struct {
+    uint16_t org;
+    size_t len;
+    uint8_t *is_insn_boundary;
+    uint8_t *is_referenced;
+    XrefList *xrefs; /* indexed by offset into buffer; allocated when show_xref != 0 */
+    const Ti84SymTable *syms;
+    int spasm_mode;
+    int show_xref;
+    char label_buf[4][64];
+    int label_buf_idx;
+} LabelMap;
+
+static void label_map_free(LabelMap *lm)
+{
+    if (!lm) return;
+    if (lm->xrefs) {
+        size_t i;
+        for (i = 0; i < lm->len; i++) {
+            free(lm->xrefs[i].callers);
+        }
+        free(lm->xrefs);
+    }
+    free(lm->is_insn_boundary);
+    free(lm->is_referenced);
+    memset(lm, 0, sizeof(*lm));
+}
+
+static int label_map_init(LabelMap *lm, uint16_t org, size_t len,
+                          const Ti84SymTable *syms, int spasm_mode, int show_xref)
+{
+    memset(lm, 0, sizeof(*lm));
+    lm->org = org;
+    lm->len = len;
+    lm->syms = syms;
+    lm->spasm_mode = spasm_mode;
+    lm->show_xref = show_xref;
+    if (len == 0) {
+        return 0;
+    }
+    lm->is_insn_boundary = (uint8_t *)calloc(len, 1);
+    lm->is_referenced = (uint8_t *)calloc(len, 1);
+    if (!lm->is_insn_boundary || !lm->is_referenced) {
+        label_map_free(lm);
+        return -1;
+    }
+    if (show_xref) {
+        lm->xrefs = (XrefList *)calloc(len, sizeof(XrefList));
+        if (!lm->xrefs) {
+            label_map_free(lm);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void label_map_add_xref(LabelMap *lm, size_t toff, uint16_t caller)
+{
+    XrefList *xl;
+    if (!lm->xrefs || toff >= lm->len) {
+        return;
+    }
+    xl = &lm->xrefs[toff];
+    /* Skip immediate duplicate from the same caller */
+    if (xl->count > 0 && xl->callers[xl->count - 1] == caller) {
+        return;
+    }
+    if (xl->count == xl->cap) {
+        size_t ncap = xl->cap ? xl->cap * 2u : 4u;
+        uint16_t *nc = (uint16_t *)realloc(xl->callers, ncap * sizeof(uint16_t));
+        if (!nc) {
+            return;
+        }
+        xl->callers = nc;
+        xl->cap = ncap;
+    }
+    xl->callers[xl->count++] = caller;
+}
+
+/* Return 1 if `addr` falls within [org, org + len) without uint16 wraparound bugs. */
+static int addr_in_range(uint16_t addr, uint16_t org, size_t len, size_t *out_off)
+{
+    uint32_t end = (uint32_t)org + (uint32_t)len;
+    if ((uint32_t)addr < (uint32_t)org || (uint32_t)addr >= end) {
+        return 0;
+    }
+    if (out_off) {
+        *out_off = (size_t)((uint32_t)addr - (uint32_t)org);
+    }
+    return 1;
+}
+
+/* Pass 1: walk the buffer to record instruction boundaries and in-range targets. */
+static void label_map_scan(LabelMap *lm, const uint8_t *data, size_t len,
+                           uint16_t org, const Ti84SymTable *syms, const DisasmConfig *cfg)
 {
     SliceReadCtx ctx = { data, len, org };
     size_t off = 0;
 
     while (off < len) {
         uint16_t pc = (uint16_t)(org + (uint16_t)off);
+        Ti84DisasmOpts opts;
+        char mnem[96];
+        int n;
+
+        memset(&opts, 0, sizeof(opts));
+        opts.ti_macros = cfg->ti_macros;
+        opts.spasm_safe = cfg->spasm_mode;
+
+        n = ti84_z80_disasm_ex(pc, read_slice_byte, &ctx, syms, &opts,
+                               mnem, sizeof(mnem), NULL, 0, NULL);
+        if (off + (size_t)n > len) {
+            /* Trailing truncated byte(s) emitted as .db */
+            off++;
+            continue;
+        }
+        lm->is_insn_boundary[off] = 1;
+        if (opts.ref_has_target) {
+            size_t toff = 0;
+            if (addr_in_range(opts.ref_target, org, len, &toff)) {
+                lm->is_referenced[toff] = 1;
+                if (lm->show_xref) {
+                    label_map_add_xref(lm, toff, pc);
+                }
+            }
+        }
+        off += (size_t)n;
+    }
+}
+
+/* Pass 2 callback: substitute a safe user symbol or L_XXXX for referenced instruction starts.
+ * Returns NULL for mid-instruction targets so raw hex is kept and spasm never errors. */
+static const char *label_map_resolve(uint16_t addr, void *ctx)
+{
+    LabelMap *lm = (LabelMap *)ctx;
+    size_t toff = 0;
+    const char *user_sym;
+
+    if (!lm || !addr_in_range(addr, lm->org, lm->len, &toff)) {
+        return NULL;
+    }
+    if (!lm->is_insn_boundary[toff] || !lm->is_referenced[toff]) {
+        return NULL;
+    }
+    if (lm->syms) {
+        user_sym = ti84_symtab_find_addr_user(lm->syms, addr);
+        if (user_sym && (!lm->spasm_mode || !ti84_symtab_is_inc_name(lm->syms, user_sym))) {
+            return user_sym;
+        }
+    }
+    {
+        char *buf = lm->label_buf[lm->label_buf_idx & 3];
+        lm->label_buf_idx++;
+        snprintf(buf, sizeof(lm->label_buf[0]), "L_%04X", (unsigned)addr);
+        return buf;
+    }
+}
+
+static void emit_xref_comment(FILE *out, const LabelMap *lm, size_t off)
+{
+    const XrefList *xl;
+    size_t i, limit;
+    if (!lm->show_xref || !lm->xrefs || off >= lm->len) {
+        return;
+    }
+    xl = &lm->xrefs[off];
+    if (xl->count == 0) {
+        return;
+    }
+    limit = (xl->count < MAX_XREF_DISPLAY) ? xl->count : MAX_XREF_DISPLAY;
+    fprintf(out, "; XREF: ");
+    for (i = 0; i < limit; i++) {
+        fprintf(out, "%s$%04X", i > 0 ? ", " : "", (unsigned)xl->callers[i]);
+    }
+    if (xl->count > MAX_XREF_DISPLAY) {
+        fprintf(out, " (+%zu more)", xl->count - MAX_XREF_DISPLAY);
+    }
+    fputc('\n', out);
+}
+
+/* ---------- Buffer Disassembly Printer ---------- */
+
+static void disasm_buffer(FILE *out, const uint8_t *data, size_t len, uint16_t org,
+                          int page_num, const Ti84SymTable *syms, const BcallTable *bt,
+                          const DisasmConfig *cfg)
+{
+    SliceReadCtx ctx = { data, len, org };
+    LabelMap lm;
+    int have_lm = 0;
+    size_t off = 0;
+
+    memset(&lm, 0, sizeof(lm));
+    if (cfg->use_labels) {
+        if (label_map_init(&lm, org, len, syms, cfg->spasm_mode, cfg->show_xref) == 0) {
+            label_map_scan(&lm, data, len, org, syms, cfg);
+            have_lm = 1;
+        }
+    }
+
+    while (off < len) {
+        uint16_t pc = (uint16_t)(org + (uint16_t)off);
+        Ti84DisasmOpts opts;
         char mnem[96], cmt[96], hex[24];
         uint8_t raw[6];
         int n;
+        int emitted_label = 0;
 
         /* Emit bcall entry-point banners if disassembling a ROM page */
         if (bt && page_num >= 0) {
@@ -289,38 +519,98 @@ static void disasm_buffer(FILE *out, const uint8_t *data, size_t len, uint16_t o
                 if (bt->entries[bi].target_page == (uint8_t)page_num &&
                     bt->entries[bi].target_addr == pc) {
                     if (bt->entries[bi].name) {
-                        fprintf(out, "\n; === bcall(%s) [$%04X] ===\n%s:\n",
+                        fprintf(out, "\n; === bcall(%s) [$%04X] ===\n",
                                 bt->entries[bi].name,
-                                (unsigned)bt->entries[bi].bcall_id,
-                                bt->entries[bi].name);
+                                (unsigned)bt->entries[bi].bcall_id);
+                        if (cfg->spasm_mode && syms &&
+                            ti84_symtab_is_inc_name(syms, bt->entries[bi].name)) {
+                            fprintf(out, "bcall_%04X:\n", (unsigned)bt->entries[bi].bcall_id);
+                        } else {
+                            fprintf(out, "%s:\n", bt->entries[bi].name);
+                        }
                     } else {
                         fprintf(out, "\n; === bcall($%04X) ===\nbcall_%04X:\n",
                                 (unsigned)bt->entries[bi].bcall_id,
                                 (unsigned)bt->entries[bi].bcall_id);
                     }
+                    emitted_label = 1;
                 }
             }
         }
 
-        if (syms) {
-            const char *sym = ti84_symtab_find_addr(syms, pc, 0);
+        if (have_lm && cfg->show_xref && lm.is_referenced[off] && lm.is_insn_boundary[off]) {
+            emit_xref_comment(out, &lm, off);
+        }
+
+        if (cfg->spasm_mode) {
+            const char *user_sym = syms ? ti84_symtab_find_addr_user(syms, pc) : NULL;
+            const char *any_sym = syms ? ti84_symtab_find_addr(syms, pc, 0) : NULL;
+            int need_ref_label = (have_lm && lm.is_referenced[off] && lm.is_insn_boundary[off]);
+            if (user_sym && (!syms || !ti84_symtab_is_inc_name(syms, user_sym))) {
+                /* Emit even after a bcall banner so label_map_resolve() targets are always defined. */
+                fprintf(out, "%s:\n", user_sym);
+                emitted_label = 1;
+            } else if (need_ref_label) {
+                fprintf(out, "L_%04X:\n", (unsigned)pc);
+                emitted_label = 1;
+            }
+            /* Never emit a bare label that redefines an equate from --inc. */
+            if (!emitted_label && any_sym) {
+                fprintf(out, "; %s\n", any_sym);
+            }
+        } else {
+            const char *sym = syms ? ti84_symtab_find_addr(syms, pc, 0) : NULL;
+            int need_ref_label = (have_lm && lm.is_referenced[off] && lm.is_insn_boundary[off]);
             if (sym) {
                 fprintf(out, "%s:\n", sym);
+                if (need_ref_label && (!syms || !ti84_symtab_find_addr_user(syms, pc))) {
+                    fprintf(out, "L_%04X:\n", (unsigned)pc);
+                }
+            } else if (need_ref_label) {
+                fprintf(out, "L_%04X:\n", (unsigned)pc);
             }
         }
 
+        memset(&opts, 0, sizeof(opts));
+        opts.ti_macros = cfg->ti_macros;
+        opts.spasm_safe = cfg->spasm_mode;
+        if (have_lm) {
+            opts.resolve_label = label_map_resolve;
+            opts.resolve_label_ctx = &lm;
+        }
+
         /* Don't let multi-byte decode read past end of buffer */
-        n = ti84_z80_disasm(pc, read_slice_byte, &ctx, syms, ti_macros,
-                            mnem, sizeof(mnem), cmt, sizeof(cmt), raw);
+        n = ti84_z80_disasm_ex(pc, read_slice_byte, &ctx, syms, &opts,
+                               mnem, sizeof(mnem), cmt, sizeof(cmt), raw);
         if (off + (size_t)n > len) {
             /* Emit trailing truncated bytes as .db */
-            fprintf(out, "  %04X: %02X             .db $%02X\n",
-                    (unsigned)pc, (unsigned)data[off], (unsigned)data[off]);
+            if (cfg->spasm_mode) {
+                if (page_num >= 0) {
+                    fprintf(out, "    .db $%02X                  ; %02X:%04X: %02X\n",
+                            (unsigned)data[off], page_num, (unsigned)pc, (unsigned)data[off]);
+                } else {
+                    fprintf(out, "    .db $%02X                  ; %04X: %02X\n",
+                            (unsigned)data[off], (unsigned)pc, (unsigned)data[off]);
+                }
+            } else {
+                fprintf(out, "  %04X: %02X             .db $%02X\n",
+                        (unsigned)pc, (unsigned)data[off], (unsigned)data[off]);
+            }
             off++;
             continue;
         }
         format_hex_bytes(raw, n, hex, sizeof(hex));
-        if (page_num >= 0) {
+        if (cfg->spasm_mode) {
+            if (page_num >= 0) {
+                fprintf(out, "    %-24s ; %02X:%04X: %s%s%s\n",
+                        mnem, page_num, (unsigned)pc, hex,
+                        cmt[0] ? " ; " : "", cmt);
+            } else {
+                fprintf(out, "    %-24s ; %04X: %s%s%s\n",
+                        mnem, (unsigned)pc, hex,
+                        cmt[0] ? " ; " : "", cmt);
+            }
+        } else if (page_num >= 0) {
             fprintf(out, "  %02X:%04X: %-14s %-24s%s%s\n",
                     page_num, (unsigned)pc, hex, mnem,
                     cmt[0] ? " ; " : "", cmt);
@@ -330,6 +620,10 @@ static void disasm_buffer(FILE *out, const uint8_t *data, size_t len, uint16_t o
                     cmt[0] ? " ; " : "", cmt);
         }
         off += (size_t)n;
+    }
+
+    if (have_lm) {
+        label_map_free(&lm);
     }
 }
 
@@ -348,7 +642,7 @@ static int parse_hex_byte_pair(const char *p)
 
 static int disasm_8xp(FILE *out, const uint8_t *buf, size_t len,
                       int has_org, uint16_t org_override,
-                      const Ti84SymTable *syms, int ti_macros)
+                      const Ti84SymTable *syms, const DisasmConfig *cfg)
 {
     size_t pos;
     uint16_t var_data_len;
@@ -357,28 +651,28 @@ static int disasm_8xp(FILE *out, const uint8_t *buf, size_t len,
     uint16_t org = has_org ? org_override : 0x9D95u;
     char vname[9];
 
-    if (len < 74 || memcmp(buf, "**TI83F*", 8) != 0) {
+    if (len < 72 || memcmp(buf, "**TI83F*", 8) != 0) {
         fprintf(stderr, "ti84dis: invalid .8xp header\n");
         return 1;
     }
-    /* Standard single-variable .8xp layout:
-     * 0..54: 55-byte file header
-     * 55..56: data section length
-     * 57..58: entry header magic (0x000D or 0x000B)
-     * 59..60: var data length
-     * 61: type ID (5=prog, 6=prot prog)
-     * 62..69: 8-char name
-     * 70: version (if 0x000D), 71: flag (if 0x000D)
-     * next 2 bytes: var data length copy
+    /* Standard single-variable .8xp (TI-83F) layout:
+     * 0..52:  53-byte file signature + comment
+     * 53..54: data section length
+     * 55..56: entry header length (0x000D or 0x000B)
+     * 57..58: var data length
+     * 59:     type ID (5=prog, 6=prot prog)
+     * 60..67: 8-char program name
+     * 68..69: version and flag (only if entry header length == 0x000D)
+     * next 2 bytes: var data length copy (offset 70 if 0x000D, 68 if 0x000B)
      * next 2 bytes: program token length (inside var data)
      * followed by program bytes
      */
     {
-        uint16_t hdr_len = (uint16_t)(buf[57] | ((uint16_t)buf[58] << 8));
-        size_t name_off = 62;
+        uint16_t hdr_len = (uint16_t)(buf[55] | ((uint16_t)buf[56] << 8));
+        size_t name_off = 60u;
         memcpy(vname, buf + name_off, 8);
         vname[8] = '\0';
-        pos = (hdr_len == 0x000Du) ? 72u : 70u;
+        pos = (hdr_len == 0x000Du) ? 70u : 68u;
     }
     if (pos + 4 > len) {
         fprintf(stderr, "ti84dis: truncated .8xp variable entry\n");
@@ -404,13 +698,14 @@ static int disasm_8xp(FILE *out, const uint8_t *buf, size_t len,
                 (unsigned)org);
     }
 
-    disasm_buffer(out, payload, payload_len, org, -1, syms, NULL, ti_macros);
+    emit_spasm_preamble(out, org, cfg);
+    disasm_buffer(out, payload, payload_len, org, -1, syms, NULL, cfg);
     return 0;
 }
 
 static int disasm_8xk(FILE *out, const uint8_t *buf, size_t len,
                       int has_org, uint16_t org_override,
-                      const Ti84SymTable *syms, int ti_macros)
+                      const Ti84SymTable *syms, const DisasmConfig *cfg)
 {
     uint8_t *pages[64];
     size_t page_max[64];
@@ -419,6 +714,7 @@ static int disasm_8xk(FILE *out, const uint8_t *buf, size_t len,
     const char *p = (const char *)buf;
     const char *end = p + len;
     uint16_t org = has_org ? org_override : 0x4000u;
+    int emitted_preamble = 0;
     int pg;
 
     memset(pages, 0, sizeof(pages));
@@ -491,7 +787,13 @@ static int disasm_8xk(FILE *out, const uint8_t *buf, size_t len,
         if (pages[pg] && page_max[pg] > 0) {
             fprintf(out, "\n; ==================== App Page %d ($%04X..$%04X) ====================\n",
                     pg, (unsigned)org, (unsigned)(org + page_max[pg] - 1u));
-            disasm_buffer(out, pages[pg], page_max[pg], org, pg, syms, NULL, ti_macros);
+            if (!emitted_preamble) {
+                emit_spasm_preamble(out, org, cfg);
+                emitted_preamble = 1;
+            } else if (cfg->spasm_mode) {
+                fprintf(out, ".org $%04X\n\n", (unsigned)org);
+            }
+            disasm_buffer(out, pages[pg], page_max[pg], org, pg, syms, NULL, cfg);
         }
         free(pages[pg]);
     }
@@ -508,7 +810,7 @@ static int is_page_erased(const uint8_t *pg)
 }
 
 static int disasm_rom_full(const char *rom_path, const char *out_dir,
-                           const Ti84SymTable *syms, int ti_macros)
+                           const Ti84SymTable *syms, const DisasmConfig *cfg)
 {
     size_t rom_len = 0;
     uint8_t *rom = read_entire_file(rom_path, &rom_len);
@@ -584,7 +886,8 @@ static int disasm_rom_full(const char *rom_path, const char *out_dir,
             fprintf(pfp, "; Note: This page contains the TI-OS bcall jump table (see bcall_table.txt)\n");
         }
         fputc('\n', pfp);
-        disasm_buffer(pfp, pg, PAGE_SIZE, org, (int)p, syms, &bt, ti_macros);
+        emit_spasm_preamble(pfp, org, cfg);
+        disasm_buffer(pfp, pg, PAGE_SIZE, org, (int)p, syms, &bt, cfg);
         fclose(pfp);
         written_pages++;
     }
@@ -626,7 +929,7 @@ static int disasm_rom_full(const char *rom_path, const char *out_dir,
 }
 
 static int disasm_rom_single_page(const char *rom_path, uint32_t page, FILE *out,
-                                  const Ti84SymTable *syms, int ti_macros)
+                                  const Ti84SymTable *syms, const DisasmConfig *cfg)
 {
     size_t rom_len = 0;
     uint8_t *rom = read_entire_file(rom_path, &rom_len);
@@ -649,8 +952,9 @@ static int disasm_rom_single_page(const char *rom_path, uint32_t page, FILE *out
     parse_rom_bcall_table(rom, rom_len, syms, &bt);
     org = (page == 0) ? 0x0000u : 0x4000u;
     fprintf(out, "; TI-83+/84+ ROM Page $%02X (org=$%04X)\n\n", (unsigned)page, (unsigned)org);
+    emit_spasm_preamble(out, org, cfg);
     disasm_buffer(out, rom + (size_t)page * PAGE_SIZE, PAGE_SIZE, org, (int)page,
-                  syms, &bt, ti_macros);
+                  syms, &bt, cfg);
     bcall_table_free(&bt);
     free(rom);
     return 0;
@@ -662,16 +966,20 @@ int main(int argc, char **argv)
     const char *rom_path = NULL;
     const char *out_path = NULL;
     const char *sym_files[MAX_SYM_FILES];
+    const char *inc_paths[MAX_SYM_FILES];
     int n_sym_files = 0;
+    int n_inc_paths = 0;
     int has_org = 0;
     uint16_t org_override = 0;
     int has_page = 0;
     uint32_t single_page = 0;
-    int ti_macros = 1;
+    DisasmConfig cfg;
     Ti84SymTable syms;
     int i;
     int rc = 0;
 
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ti_macros = 1;
     ti84_symtab_init(&syms);
 
     for (i = 1; i < argc; i++) {
@@ -683,17 +991,28 @@ int main(int argc, char **argv)
             puts("ti84dis " TI84DIS_VERSION);
             return 0;
         } else if (strcmp(a, "--no-macros") == 0) {
-            ti_macros = 0;
+            cfg.ti_macros = 0;
+        } else if (strcmp(a, "--spasm") == 0) {
+            cfg.spasm_mode = 1;
+            cfg.use_labels = 1;
+        } else if (strcmp(a, "--labels") == 0) {
+            cfg.use_labels = 1;
+        } else if (strcmp(a, "--xref") == 0) {
+            cfg.show_xref = 1;
         } else if (strcmp(a, "--rom") == 0 && i + 1 < argc) {
             rom_path = argv[++i];
         } else if (strcmp(a, "--out") == 0 && i + 1 < argc) {
             out_path = argv[++i];
         } else if ((strcmp(a, "--sym") == 0 || strcmp(a, "--inc") == 0) && i + 1 < argc) {
+            const char *p = argv[++i];
             if (n_sym_files >= MAX_SYM_FILES) {
                 fprintf(stderr, "ti84dis: too many --sym/--inc files (max %d)\n", MAX_SYM_FILES);
                 return 2;
             }
-            sym_files[n_sym_files++] = argv[++i];
+            sym_files[n_sym_files++] = p;
+            if (strcmp(a, "--inc") == 0) {
+                inc_paths[n_inc_paths++] = p;
+            }
         } else if (strcmp(a, "--org") == 0 && i + 1 < argc) {
             uint32_t v = 0;
             if (parse_u32(argv[++i], 16, &v) != 0 || v > 0xFFFFu) {
@@ -717,6 +1036,9 @@ int main(int argc, char **argv)
         }
     }
 
+    cfg.inc_paths = inc_paths;
+    cfg.n_inc_paths = n_inc_paths;
+
     for (i = 0; i < n_sym_files; i++) {
         char err[256];
         if (ti84_symtab_load_file(&syms, sym_files[i], err, sizeof(err)) < 0) {
@@ -737,7 +1059,7 @@ int main(int argc, char **argv)
                     return 1;
                 }
             }
-            rc = disasm_rom_single_page(rom_path, single_page, out, &syms, ti_macros);
+            rc = disasm_rom_single_page(rom_path, single_page, out, &syms, &cfg);
             if (out_path) fclose(out);
         } else {
             if (!out_path) {
@@ -745,7 +1067,7 @@ int main(int argc, char **argv)
                 ti84_symtab_free(&syms);
                 return 2;
             }
-            rc = disasm_rom_full(rom_path, out_path, &syms, ti_macros);
+            rc = disasm_rom_full(rom_path, out_path, &syms, &cfg);
         }
         ti84_symtab_free(&syms);
         return rc;
@@ -777,13 +1099,14 @@ int main(int argc, char **argv)
         }
 
         if (len >= 8 && memcmp(buf, "**TI83F*", 8) == 0) {
-            rc = disasm_8xp(out, buf, len, has_org, org_override, &syms, ti_macros);
+            rc = disasm_8xp(out, buf, len, has_org, org_override, &syms, &cfg);
         } else if (len >= 8 && memcmp(buf, "**TIFL**", 8) == 0) {
-            rc = disasm_8xk(out, buf, len, has_org, org_override, &syms, ti_macros);
+            rc = disasm_8xk(out, buf, len, has_org, org_override, &syms, &cfg);
         } else {
             uint16_t org = has_org ? org_override : 0x0000u;
             fprintf(out, "; Raw binary (%zu bytes, org=$%04X)\n\n", len, (unsigned)org);
-            disasm_buffer(out, buf, len, org, -1, &syms, NULL, ti_macros);
+            emit_spasm_preamble(out, org, &cfg);
+            disasm_buffer(out, buf, len, org, -1, &syms, NULL, &cfg);
             rc = 0;
         }
 

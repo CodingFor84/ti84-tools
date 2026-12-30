@@ -13,6 +13,7 @@ typedef struct {
     uint16_t addr;
     int is_bcall;          /* 1 if name starts with '_' (TI-OS bcall/bjump equate) */
     int allow_addr_lookup; /* 1 if eligible for reverse addr->name disassembly annotation */
+    int from_inc;          /* 1 if loaded from a .inc file (e.g. ti83plus.inc) */
 } Ti84Symbol;
 
 typedef struct {
@@ -34,11 +35,45 @@ int ti84_symtab_load_file(Ti84SymTable *tab, const char *path, char *err, size_t
  * otherwise matches only non-bcall symbols (labels/RAM equates). */
 const char *ti84_symtab_find_addr(const Ti84SymTable *tab, uint16_t addr, int want_bcall);
 
+/* Lookup exact address -> non-bcall symbol name loaded from a non-.inc source
+ * (returns NULL if none). Useful to avoid emitting duplicate labels for .inc equates. */
+const char *ti84_symtab_find_addr_user(const Ti84SymTable *tab, uint16_t addr);
+
+/* Returns 1 if any symbol with the given name (case-insensitive) came from a .inc file. */
+int ti84_symtab_is_inc_name(const Ti84SymTable *tab, const char *name);
+
 /* Lookup symbol name (case-insensitive) -> address. Returns 0 on match, -1 if not found. */
 int ti84_symtab_find_name(const Ti84SymTable *tab, const char *name, uint16_t *out_addr);
 
 /* Byte-reader callback for disassembling from live Z80 memory, Flash pages, or buffers. */
 typedef uint8_t (*Ti84ReadByteFn)(uint16_t addr, void *ctx);
+
+/* Options and per-instruction output metadata for ti84_z80_disasm_ex(). */
+typedef struct {
+    int ti_macros;            /* 1: expand rst 28h / call 0050h into bcall/bjump */
+    int spasm_safe;           /* 1: emit .db for undocumented opcodes rejected by spasm-ng */
+    /* Optional callback mapping a 16-bit target address to a label name.
+     * When non-NULL and returning a non-empty string, replaces $XXXX in operands. */
+    const char *(*resolve_label)(uint16_t addr, void *ctx);
+    void *resolve_label_ctx;
+    /* Output fields populated by ti84_z80_disasm_ex() for 2-pass labeling and xref. */
+    int ref_has_target;
+    uint16_t ref_target;
+    int ref_is_branch;
+} Ti84DisasmOpts;
+
+/* Extended disassembler entry point supporting spasm-safe emission, custom label
+ * resolution, and referenced-address extraction. */
+int ti84_z80_disasm_ex(uint16_t pc,
+                       Ti84ReadByteFn read_byte,
+                       void *ctx,
+                       const Ti84SymTable *syms,
+                       Ti84DisasmOpts *opts,
+                       char *out,
+                       size_t out_cap,
+                       char *comment,
+                       size_t comment_cap,
+                       uint8_t raw_out[6]);
 
 /* Disassemble one Z80 instruction at `pc` using `read_byte`.
  * Recognizes TI-83+/84+ `rst 28h ; .dw id` as `bcall($XXXX)` (or `bcall(_Name)`)

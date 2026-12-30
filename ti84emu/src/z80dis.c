@@ -49,7 +49,7 @@ void ti84_symtab_free(Ti84SymTable *tab)
 }
 
 static void symtab_add_ex(Ti84SymTable *tab, const char *name, uint16_t addr,
-                          int is_bcall, int allow_addr_lookup)
+                          int is_bcall, int allow_addr_lookup, int from_inc)
 {
     if (!tab || !name || !name[0]) return;
     if (tab->count == tab->cap) {
@@ -64,12 +64,13 @@ static void symtab_add_ex(Ti84SymTable *tab, const char *name, uint16_t addr,
     tab->items[tab->count].addr = addr;
     tab->items[tab->count].is_bcall = is_bcall ? 1 : 0;
     tab->items[tab->count].allow_addr_lookup = allow_addr_lookup ? 1 : 0;
+    tab->items[tab->count].from_inc = from_inc ? 1 : 0;
     tab->count++;
 }
 
 void ti84_symtab_add(Ti84SymTable *tab, const char *name, uint16_t addr, int is_bcall)
 {
-    symtab_add_ex(tab, name, addr, is_bcall, 1);
+    symtab_add_ex(tab, name, addr, is_bcall, 1, 0);
 }
 
 static int has_inc_ext(const char *path)
@@ -211,7 +212,7 @@ int ti84_symtab_load_file(Ti84SymTable *tab, const char *path, char *err, size_t
                 int is_bc = (t1[0] == '_' && addr >= 0x4000u && addr <= 0x80FFu) ? 1 : 0;
                 /* For .inc files, ignore small flag/token/port constants (< $8000) in reverse lookup. */
                 int allow_rev = is_inc_file ? (is_bc || addr >= 0x8000u) : 1;
-                symtab_add_ex(tab, t1, addr, is_bc, allow_rev);
+                symtab_add_ex(tab, t1, addr, is_bc, allow_rev, is_inc_file);
                 loaded++;
             }
             continue;
@@ -221,7 +222,7 @@ int ti84_symtab_load_file(Ti84SymTable *tab, const char *path, char *err, size_t
         if ((strcmp(t2, "X") == 0 || strcmp(t2, "L") == 0) && parse_hex_plain(t3, &zds_addr) == 0 &&
             zds_addr <= 0xFFFFu) {
             int is_bc = (t1[0] == '_' && zds_addr >= 0x4000u && zds_addr <= 0x80FFu) ? 1 : 0;
-            symtab_add_ex(tab, t1, (uint16_t)zds_addr, is_bc, 1);
+            symtab_add_ex(tab, t1, (uint16_t)zds_addr, is_bc, 1, is_inc_file);
             loaded++;
             continue;
         }
@@ -247,6 +248,31 @@ const char *ti84_symtab_find_addr(const Ti84SymTable *tab, uint16_t addr, int wa
     return NULL;
 }
 
+const char *ti84_symtab_find_addr_user(const Ti84SymTable *tab, uint16_t addr)
+{
+    size_t i;
+    if (!tab) return NULL;
+    for (i = 0; i < tab->count; i++) {
+        if (tab->items[i].addr == addr && tab->items[i].allow_addr_lookup &&
+            !tab->items[i].is_bcall && !tab->items[i].from_inc) {
+            return tab->items[i].name;
+        }
+    }
+    return NULL;
+}
+
+int ti84_symtab_is_inc_name(const Ti84SymTable *tab, const char *name)
+{
+    size_t i;
+    if (!tab || !name || !name[0]) return 0;
+    for (i = 0; i < tab->count; i++) {
+        if (tab->items[i].from_inc && ci_eq(tab->items[i].name, name)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int ti84_symtab_find_name(const Ti84SymTable *tab, const char *name, uint16_t *out_addr)
 {
     size_t i;
@@ -266,6 +292,7 @@ typedef struct {
     uint16_t pc;
     Ti84ReadByteFn read_byte;
     void *ctx;
+    Ti84DisasmOpts *opts;
     uint8_t raw[6];
     int len;
 } DisReader;
@@ -292,6 +319,27 @@ static void fmt_disp(char *buf, size_t cap, const char *ixy, int8_t d)
     } else {
         snprintf(buf, cap, "(%s-$%02X)", ixy, (unsigned)(-(int)d));
     }
+}
+
+/* Format a 16-bit branch/call or memory/immediate target operand.
+ * Records reference metadata in r->opts (when present) for 2-pass auto-labeling
+ * and cross-reference collection, and substitutes a resolved label name when
+ * r->opts->resolve_label returns one. */
+static void fmt_addr_operand(DisReader *r, uint16_t addr, int is_branch, char *buf, size_t cap)
+{
+    if (r->opts) {
+        r->opts->ref_has_target = 1;
+        r->opts->ref_target = addr;
+        r->opts->ref_is_branch = is_branch ? 1 : 0;
+        if (r->opts->resolve_label) {
+            const char *lbl = r->opts->resolve_label(addr, r->opts->resolve_label_ctx);
+            if (lbl && lbl[0]) {
+                snprintf(buf, cap, "%s", lbl);
+                return;
+            }
+        }
+    }
+    snprintf(buf, cap, "$%04X", (unsigned)addr);
 }
 
 static void note_sym(char *comment, size_t comment_cap, const Ti84SymTable *syms, uint16_t addr)
@@ -329,11 +377,13 @@ static void reg8_name(int idx, const char *ixy, int has_disp, int8_t d, char *bu
     }
 }
 
-static int disasm_cb(DisReader *r, const char *ixy, char *out, size_t out_cap)
+static int disasm_cb(DisReader *r, const char *ixy, char *out, size_t out_cap,
+                     char *comment, size_t comment_cap)
 {
     int8_t d = 0;
     uint8_t op;
     int x, y, z;
+    int spasm_safe = (r->opts && r->opts->spasm_safe) ? 1 : 0;
     char target[24];
 
     if (ixy) {
@@ -351,7 +401,17 @@ static int disasm_cb(DisReader *r, const char *ixy, char *out, size_t out_cap)
 
     if (x == 0) {
         if (ixy && z != 6) {
-            snprintf(out, out_cap, "%s %s,%s", kRot[y], target, kReg8[z]);
+            if (spasm_safe) {
+                /* spasm-ng rejects 3-operand DD/FD CB compound rotate/shift ops */
+                snprintf(out, out_cap, ".db $%02X,$%02X,$%02X,$%02X",
+                         (unsigned)r->raw[0], (unsigned)r->raw[1],
+                         (unsigned)r->raw[2], (unsigned)r->raw[3]);
+                if (comment && comment_cap > 0) {
+                    snprintf(comment, comment_cap, "%s %s,%s", kRot[y], target, kReg8[z]);
+                }
+            } else {
+                snprintf(out, out_cap, "%s %s,%s", kRot[y], target, kReg8[z]);
+            }
         } else {
             snprintf(out, out_cap, "%s %s", kRot[y], target);
         }
@@ -359,13 +419,33 @@ static int disasm_cb(DisReader *r, const char *ixy, char *out, size_t out_cap)
         snprintf(out, out_cap, "bit %d,%s", y, target);
     } else if (x == 2) {
         if (ixy && z != 6) {
-            snprintf(out, out_cap, "res %d,%s,%s", y, target, kReg8[z]);
+            if (spasm_safe) {
+                /* spasm-ng rejects 3-operand DD/FD CB compound res ops */
+                snprintf(out, out_cap, ".db $%02X,$%02X,$%02X,$%02X",
+                         (unsigned)r->raw[0], (unsigned)r->raw[1],
+                         (unsigned)r->raw[2], (unsigned)r->raw[3]);
+                if (comment && comment_cap > 0) {
+                    snprintf(comment, comment_cap, "res %d,%s,%s", y, target, kReg8[z]);
+                }
+            } else {
+                snprintf(out, out_cap, "res %d,%s,%s", y, target, kReg8[z]);
+            }
         } else {
             snprintf(out, out_cap, "res %d,%s", y, target);
         }
     } else {
         if (ixy && z != 6) {
-            snprintf(out, out_cap, "set %d,%s,%s", y, target, kReg8[z]);
+            if (spasm_safe) {
+                /* spasm-ng rejects 3-operand DD/FD CB compound set ops */
+                snprintf(out, out_cap, ".db $%02X,$%02X,$%02X,$%02X",
+                         (unsigned)r->raw[0], (unsigned)r->raw[1],
+                         (unsigned)r->raw[2], (unsigned)r->raw[3]);
+                if (comment && comment_cap > 0) {
+                    snprintf(comment, comment_cap, "set %d,%s,%s", y, target, kReg8[z]);
+                }
+            } else {
+                snprintf(out, out_cap, "set %d,%s,%s", y, target, kReg8[z]);
+            }
         } else {
             snprintf(out, out_cap, "set %d,%s", y, target);
         }
@@ -382,12 +462,22 @@ static int disasm_ed(DisReader *r, const Ti84SymTable *syms, char *out, size_t o
     int z = op & 7;
     int p = (y >> 1) & 3;
     int q = y & 1;
+    int spasm_safe = (r->opts && r->opts->spasm_safe) ? 1 : 0;
 
     if (x == 1) {
         switch (z) {
         case 0:
-            if (y == 6) snprintf(out, out_cap, "in (c)");
-            else snprintf(out, out_cap, "in %s,(c)", kReg8[y]);
+            if (y == 6) {
+                if (spasm_safe) {
+                    /* spasm-ng rejects undocumented "in (c)" (ED 70) */
+                    snprintf(out, out_cap, ".db $ED,$%02X", (unsigned)op);
+                    if (comment && comment_cap > 0) snprintf(comment, comment_cap, "in (c)");
+                } else {
+                    snprintf(out, out_cap, "in (c)");
+                }
+            } else {
+                snprintf(out, out_cap, "in %s,(c)", kReg8[y]);
+            }
             return r->len;
         case 1:
             if (y == 6) snprintf(out, out_cap, "out (c),0");
@@ -398,8 +488,10 @@ static int disasm_ed(DisReader *r, const Ti84SymTable *syms, char *out, size_t o
             return r->len;
         case 3: {
             uint16_t nn = rd16(r);
-            if (q == 0) snprintf(out, out_cap, "ld ($%04X),%s", nn, kReg16[p]);
-            else snprintf(out, out_cap, "ld %s,($%04X)", kReg16[p], nn);
+            char opnd[64];
+            fmt_addr_operand(r, nn, 0, opnd, sizeof(opnd));
+            if (q == 0) snprintf(out, out_cap, "ld (%s),%s", opnd, kReg16[p]);
+            else snprintf(out, out_cap, "ld %s,(%s)", kReg16[p], opnd);
             note_sym(comment, comment_cap, syms, nn);
             return r->len;
         }
@@ -411,7 +503,13 @@ static int disasm_ed(DisReader *r, const Ti84SymTable *syms, char *out, size_t o
             return r->len;
         case 6: {
             static const char *const kIM[8] = {"0", "0/1", "1", "2", "0", "0/1", "1", "2"};
-            snprintf(out, out_cap, "im %s", kIM[y]);
+            if (spasm_safe && (y == 1 || y == 5)) {
+                /* spasm-ng rejects undocumented "im 0/1" (ED 4E / ED 6E) */
+                snprintf(out, out_cap, ".db $ED,$%02X", (unsigned)op);
+                if (comment && comment_cap > 0) snprintf(comment, comment_cap, "im %s", kIM[y]);
+            } else {
+                snprintf(out, out_cap, "im %s", kIM[y]);
+            }
             return r->len;
         }
         case 7: {
@@ -437,27 +535,36 @@ static int disasm_ed(DisReader *r, const Ti84SymTable *syms, char *out, size_t o
     return r->len;
 }
 
-int ti84_z80_disasm(uint16_t pc,
-                    Ti84ReadByteFn read_byte,
-                    void *ctx,
-                    const Ti84SymTable *syms,
-                    int ti_macros,
-                    char *out,
-                    size_t out_cap,
-                    char *comment,
-                    size_t comment_cap,
-                    uint8_t raw_out[6])
+int ti84_z80_disasm_ex(uint16_t pc,
+                       Ti84ReadByteFn read_byte,
+                       void *ctx,
+                       const Ti84SymTable *syms,
+                       Ti84DisasmOpts *opts,
+                       char *out,
+                       size_t out_cap,
+                       char *comment,
+                       size_t comment_cap,
+                       uint8_t raw_out[6])
 {
     DisReader r;
     uint8_t op;
     const char *ixy = NULL;
     const char *hl_name = "hl";
+    int ti_macros = opts ? opts->ti_macros : 1;
     int x, y, z, p, q;
+    char opnd[64];
 
     memset(&r, 0, sizeof(r));
     r.pc = pc;
     r.read_byte = read_byte;
     r.ctx = ctx;
+    r.opts = opts;
+
+    if (opts) {
+        opts->ref_has_target = 0;
+        opts->ref_target = 0;
+        opts->ref_is_branch = 0;
+    }
 
     if (comment && comment_cap > 0) comment[0] = '\0';
 
@@ -473,11 +580,11 @@ int ti84_z80_disasm(uint16_t pc,
             goto done;
         }
         if (op == 0xCBu) {
-            disasm_cb(&r, ixy, out, out_cap);
+            disasm_cb(&r, ixy, out, out_cap, comment, comment_cap);
             goto done;
         }
     } else if (op == 0xCBu) {
-        disasm_cb(&r, NULL, out, out_cap);
+        disasm_cb(&r, NULL, out, out_cap, comment, comment_cap);
         goto done;
     } else if (op == 0xEDu) {
         disasm_ed(&r, syms, out, out_cap, comment, comment_cap);
@@ -509,7 +616,8 @@ int ti84_z80_disasm(uint16_t pc,
             }
             goto done;
         }
-        snprintf(out, out_cap, "call $%04X", target);
+        fmt_addr_operand(&r, target, 1, opnd, sizeof(opnd));
+        snprintf(out, out_cap, "call %s", opnd);
         note_sym(comment, comment_cap, syms, target);
         goto done;
     }
@@ -529,21 +637,24 @@ int ti84_z80_disasm(uint16_t pc,
             case 2: {
                 int8_t d = (int8_t)rd8(&r);
                 uint16_t tgt = (uint16_t)(pc + r.len + d);
-                snprintf(out, out_cap, "djnz $%04X", tgt);
+                fmt_addr_operand(&r, tgt, 1, opnd, sizeof(opnd));
+                snprintf(out, out_cap, "djnz %s", opnd);
                 note_sym(comment, comment_cap, syms, tgt);
                 break;
             }
             case 3: {
                 int8_t d = (int8_t)rd8(&r);
                 uint16_t tgt = (uint16_t)(pc + r.len + d);
-                snprintf(out, out_cap, "jr $%04X", tgt);
+                fmt_addr_operand(&r, tgt, 1, opnd, sizeof(opnd));
+                snprintf(out, out_cap, "jr %s", opnd);
                 note_sym(comment, comment_cap, syms, tgt);
                 break;
             }
             default: {
                 int8_t d = (int8_t)rd8(&r);
                 uint16_t tgt = (uint16_t)(pc + r.len + d);
-                snprintf(out, out_cap, "jr %s,$%04X", kCC[y - 4], tgt);
+                fmt_addr_operand(&r, tgt, 1, opnd, sizeof(opnd));
+                snprintf(out, out_cap, "jr %s,%s", kCC[y - 4], opnd);
                 note_sym(comment, comment_cap, syms, tgt);
                 break;
             }
@@ -553,7 +664,8 @@ int ti84_z80_disasm(uint16_t pc,
             if (q == 0) {
                 uint16_t nn = rd16(&r);
                 const char *rp = (p == 2) ? hl_name : kReg16[p];
-                snprintf(out, out_cap, "ld %s,$%04X", rp, nn);
+                fmt_addr_operand(&r, nn, 0, opnd, sizeof(opnd));
+                snprintf(out, out_cap, "ld %s,%s", rp, opnd);
                 note_sym(comment, comment_cap, syms, nn);
             } else {
                 const char *rp = (p == 2) ? hl_name : kReg16[p];
@@ -567,13 +679,15 @@ int ti84_z80_disasm(uint16_t pc,
                 case 1: snprintf(out, out_cap, "ld (de),a"); break;
                 case 2: {
                     uint16_t nn = rd16(&r);
-                    snprintf(out, out_cap, "ld ($%04X),%s", nn, hl_name);
+                    fmt_addr_operand(&r, nn, 0, opnd, sizeof(opnd));
+                    snprintf(out, out_cap, "ld (%s),%s", opnd, hl_name);
                     note_sym(comment, comment_cap, syms, nn);
                     break;
                 }
                 case 3: {
                     uint16_t nn = rd16(&r);
-                    snprintf(out, out_cap, "ld ($%04X),a", nn);
+                    fmt_addr_operand(&r, nn, 0, opnd, sizeof(opnd));
+                    snprintf(out, out_cap, "ld (%s),a", opnd);
                     note_sym(comment, comment_cap, syms, nn);
                     break;
                 }
@@ -584,13 +698,15 @@ int ti84_z80_disasm(uint16_t pc,
                 case 1: snprintf(out, out_cap, "ld a,(de)"); break;
                 case 2: {
                     uint16_t nn = rd16(&r);
-                    snprintf(out, out_cap, "ld %s,($%04X)", hl_name, nn);
+                    fmt_addr_operand(&r, nn, 0, opnd, sizeof(opnd));
+                    snprintf(out, out_cap, "ld %s,(%s)", hl_name, opnd);
                     note_sym(comment, comment_cap, syms, nn);
                     break;
                 }
                 case 3: {
                     uint16_t nn = rd16(&r);
-                    snprintf(out, out_cap, "ld a,($%04X)", nn);
+                    fmt_addr_operand(&r, nn, 0, opnd, sizeof(opnd));
+                    snprintf(out, out_cap, "ld a,(%s)", opnd);
                     note_sym(comment, comment_cap, syms, nn);
                     break;
                 }
@@ -663,7 +779,8 @@ int ti84_z80_disasm(uint16_t pc,
             break;
         case 2: {
             uint16_t nn = rd16(&r);
-            snprintf(out, out_cap, "jp %s,$%04X", kCC[y], nn);
+            fmt_addr_operand(&r, nn, 1, opnd, sizeof(opnd));
+            snprintf(out, out_cap, "jp %s,%s", kCC[y], opnd);
             note_sym(comment, comment_cap, syms, nn);
             break;
         }
@@ -671,7 +788,8 @@ int ti84_z80_disasm(uint16_t pc,
             switch (y) {
             case 0: {
                 uint16_t nn = rd16(&r);
-                snprintf(out, out_cap, "jp $%04X", nn);
+                fmt_addr_operand(&r, nn, 1, opnd, sizeof(opnd));
+                snprintf(out, out_cap, "jp %s", opnd);
                 note_sym(comment, comment_cap, syms, nn);
                 break;
             }
@@ -694,7 +812,8 @@ int ti84_z80_disasm(uint16_t pc,
             break;
         case 4: {
             uint16_t nn = rd16(&r);
-            snprintf(out, out_cap, "call %s,$%04X", kCC[y], nn);
+            fmt_addr_operand(&r, nn, 1, opnd, sizeof(opnd));
+            snprintf(out, out_cap, "call %s,%s", kCC[y], opnd);
             note_sym(comment, comment_cap, syms, nn);
             break;
         }
@@ -704,7 +823,8 @@ int ti84_z80_disasm(uint16_t pc,
                 snprintf(out, out_cap, "push %s", rp);
             } else {
                 uint16_t nn = rd16(&r);
-                snprintf(out, out_cap, "call $%04X", nn);
+                fmt_addr_operand(&r, nn, 1, opnd, sizeof(opnd));
+                snprintf(out, out_cap, "call %s", opnd);
                 note_sym(comment, comment_cap, syms, nn);
             }
             break;
@@ -727,4 +847,22 @@ done:
         }
     }
     return r.len;
+}
+
+int ti84_z80_disasm(uint16_t pc,
+                    Ti84ReadByteFn read_byte,
+                    void *ctx,
+                    const Ti84SymTable *syms,
+                    int ti_macros,
+                    char *out,
+                    size_t out_cap,
+                    char *comment,
+                    size_t comment_cap,
+                    uint8_t raw_out[6])
+{
+    Ti84DisasmOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.ti_macros = ti_macros;
+    return ti84_z80_disasm_ex(pc, read_byte, ctx, syms, &opts,
+                              out, out_cap, comment, comment_cap, raw_out);
 }
